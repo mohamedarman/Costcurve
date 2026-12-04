@@ -5,7 +5,20 @@
 import crypto from 'crypto';
 import { User } from './types.ts';
 
-const SECRET_KEY = process.env.SECRET_KEY || 'student-expense-tracker-secure-secret-key-prod-2026';
+function resolveSigningSecret(): string {
+  const configured = process.env.SECRET_KEY?.trim();
+  if (configured && configured.length >= 32) {
+    return configured;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    console.warn(
+      'SECURITY WARNING: SECRET_KEY is missing or shorter than 32 characters in production. Using an ephemeral runtime secret; sessions will invalidate on restart.'
+    );
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SECRET_KEY = resolveSigningSecret();
 
 /**
  * Hash password using scrypt with random salt
@@ -27,6 +40,9 @@ export function verifyPassword(password: string, hash: string, salt: string): bo
     const derivedKey = crypto.scryptSync(password, salt, 64);
     const keyBuffer = Buffer.from(derivedKey.toString('hex'), 'hex');
     const hashBuffer = Buffer.from(hash, 'hex');
+    if (keyBuffer.length !== hashBuffer.length) {
+      return false;
+    }
     return crypto.timingSafeEqual(keyBuffer, hashBuffer);
   } catch {
     return false;
@@ -52,11 +68,13 @@ export function generateToken(user: User): string {
 }
 
 /**
- * Verify and decode a session token
+ * Verify and decode a session token using constant-time HMAC signature verification
  */
 export function verifyToken(token: string): { userId: string; email: string; name: string } | null {
-  if (!token || !token.includes('.')) return null;
-  const [payloadStr, signature] = token.split('.');
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadStr, signature] = parts;
   if (!payloadStr || !signature) return null;
 
   const expectedSignature = crypto
@@ -64,12 +82,19 @@ export function verifyToken(token: string): { userId: string; email: string; nam
     .update(payloadStr)
     .digest('base64url');
 
-  if (signature !== expectedSignature) return null;
+  const sigBuf = Buffer.from(signature, 'utf8');
+  const expectedBuf = Buffer.from(expectedSignature, 'utf8');
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
 
   try {
     const payload = JSON.parse(Buffer.from(payloadStr, 'base64url').toString('utf8'));
     if (payload.exp && Date.now() > payload.exp) {
       return null; // Expired
+    }
+    if (typeof payload.userId !== 'string' || typeof payload.email !== 'string') {
+      return null;
     }
     return { userId: payload.userId, email: payload.email, name: payload.name };
   } catch {

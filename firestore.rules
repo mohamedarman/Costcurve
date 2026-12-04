@@ -256,21 +256,24 @@ service cloud.firestore {
         request.auth.uid == userId &&
         isValidUserProfile(incoming()) &&
         incoming().id == request.auth.uid &&
+        (!('email' in request.auth.token) || incoming().email == request.auth.token.email.lower()) &&
         incoming().status == 'active';
 
       allow update: if isSignedIn() &&
         isValidId(userId) &&
         isValidUserProfile(incoming()) &&
-        incoming().id == existing().id && (
+        incoming().id == existing().id &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt && (
           // Action 1: Owner updates their own profile settings while account is active
           (
             request.auth.uid == userId &&
             existing().status == 'active' &&
             incoming().status == existing().status &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'email', 'currency', 'theme', 'monthlyBudget',
+              'name', 'currency', 'theme', 'monthlyBudget',
               'semesterBudget', 'semesterEndDate', 'collegeName',
-              'degreeSemester', 'createdAt', 'updatedAt'
+              'degreeSemester', 'updatedAt'
             ])
           ) ||
           // Action 2: Platform Admin suspends/reactivates or updates user status
@@ -295,16 +298,23 @@ service cloud.firestore {
         isValidId(adminId) &&
         isValidAdminRecord(incoming()) &&
         incoming().uid == adminId &&
-        isAdmin();
+        isAdmin() &&
+        (incoming().role == 'admin' || isBootstrappedOwner());
 
       allow update: if isVerified() &&
         isValidId(adminId) &&
         isValidAdminRecord(incoming()) &&
         incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
         isAdmin() &&
+        (incoming().role == 'admin' || isBootstrappedOwner()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['role', 'grantedBy', 'updatedAt']);
 
-      allow delete: if isVerified() && isValidId(adminId) && isAdmin();
+      allow delete: if isVerified() &&
+        isValidId(adminId) &&
+        isAdmin() &&
+        (existing().role != 'owner' || isBootstrappedOwner());
     }
 
     // /categories/{categoryId} — User-owned custom categories
@@ -323,6 +333,7 @@ service cloud.firestore {
         existing().userId == request.auth.uid &&
         incoming().id == existing().id &&
         incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'kind', 'color', 'icon', 'isEssential', 'updatedAt']);
 
       allow delete: if isSignedIn() && isValidId(categoryId) && existing().userId == request.auth.uid;
@@ -344,6 +355,7 @@ service cloud.firestore {
         existing().userId == request.auth.uid &&
         incoming().id == existing().id &&
         incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'amount', 'kind', 'categoryId', 'categoryName',
           'description', 'merchant', 'date', 'paymentMethod',
@@ -369,6 +381,7 @@ service cloud.firestore {
         existing().userId == request.auth.uid &&
         incoming().id == existing().id &&
         incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly(['amount', 'warningThreshold', 'updatedAt']);
 
       allow delete: if isSignedIn() && isValidId(budgetId) && existing().userId == request.auth.uid;
@@ -390,6 +403,7 @@ service cloud.firestore {
         existing().userId == request.auth.uid &&
         incoming().id == existing().id &&
         incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
         (existing().status != 'completed' || isAdmin()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'targetAmount', 'currentAmount', 'targetDate', 'status', 'updatedAt']);
 
@@ -412,6 +426,7 @@ service cloud.firestore {
         existing().userId == request.auth.uid &&
         incoming().id == existing().id &&
         incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
         (existing().status != 'cancelled' || isAdmin()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'amount', 'nextDueDate', 'status', 'autoLog', 'notes', 'updatedAt']);
 
@@ -434,6 +449,7 @@ service cloud.firestore {
         existing().userId == request.auth.uid &&
         incoming().id == existing().id &&
         incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
         (existing().status != 'settled' || isAdmin()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'participants', 'updatedAt']);
 
@@ -456,6 +472,7 @@ service cloud.firestore {
         existing().userId == request.auth.uid &&
         incoming().id == existing().id &&
         incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
         (existing().status != 'settled' || isAdmin()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'amount', 'description', 'dueDate', 'updatedAt']);
 

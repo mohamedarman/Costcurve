@@ -28,6 +28,7 @@ import {
   auth,
   db,
   googleProvider,
+  isFirebaseConfigured,
   BOOTSTRAPPED_ADMIN_EMAILS,
   OperationType,
   handleFirestoreError,
@@ -94,7 +95,7 @@ export function clearLegacyLocalStorage() {
 }
 
 export function getStoredToken(): string | null {
-  if (auth.currentUser) return 'firebase_authenticated';
+  if (isFirebaseConfigured && auth?.currentUser) return 'firebase_authenticated';
   if (clientStore.getCurrentUser()) return 'client_authenticated';
   return null;
 }
@@ -109,16 +110,18 @@ async function resolveAuthMode(): Promise<
   | { mode: 'firebase'; fbUser: FirebaseUser }
   | { mode: 'local'; localUser: User }
 > {
-  if (auth.currentUser) {
+  if (isFirebaseConfigured && auth?.currentUser) {
     return { mode: 'firebase', fbUser: auth.currentUser };
   }
   const localCurrent = clientStore.getCurrentUser();
   if (localCurrent) {
     return { mode: 'local', localUser: localCurrent };
   }
-  const resolvedFb = await waitForAuthUser();
-  if (resolvedFb) {
-    return { mode: 'firebase', fbUser: resolvedFb };
+  if (isFirebaseConfigured && auth) {
+    const resolvedFb = await waitForAuthUser();
+    if (resolvedFb) {
+      return { mode: 'firebase', fbUser: resolvedFb };
+    }
   }
   const localAfterWait = clientStore.getCurrentUser();
   if (localAfterWait) {
@@ -221,9 +224,12 @@ function mapDocToUser(
 
 async function checkAdminStatus(fbUser: FirebaseUser): Promise<{ isAdmin: boolean; isOwner: boolean }> {
   const email = (fbUser.email || '').toLowerCase();
-  const isOwner = BOOTSTRAPPED_ADMIN_EMAILS.has(email);
+  const isOwner = Boolean(fbUser.emailVerified && BOOTSTRAPPED_ADMIN_EMAILS.has(email));
   if (isOwner) {
     return { isAdmin: true, isOwner: true };
+  }
+  if (!isFirebaseConfigured || !db || !fbUser.emailVerified) {
+    return { isAdmin: false, isOwner: false };
   }
   try {
     const adminSnap = await getDoc(doc(db, 'admins', fbUser.uid));
@@ -476,6 +482,12 @@ export const api = {
     clearProfileCache();
     clientStore.setCurrentUserId(null);
 
+    if (!isFirebaseConfigured || !auth) {
+      throw new Error(
+        'Cloud Google Sign-In is not configured for this build. Configure VITE_FIREBASE_* environment secrets or sign in with email & password below.'
+      );
+    }
+
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       const user = await ensureUserProfileInFirestore(cred.user);
@@ -516,6 +528,25 @@ export const api = {
     const cleanEmail = (data.email || '').trim().toLowerCase();
     if (!cleanEmail || !data.password || data.password.length < 6) {
       throw new Error('Please enter a valid email address and a password of at least 6 characters.');
+    }
+
+    if (!isFirebaseConfigured || !auth) {
+      if (clientStore.hasUserWithEmail(cleanEmail)) {
+        const loginRes = clientStore.login(cleanEmail, data.password);
+        return {
+          user: loginRes.user,
+          token: loginRes.token,
+          requiresEmailVerification: false,
+          message: loginRes.message,
+        };
+      }
+      const localReg = clientStore.register(data);
+      return {
+        user: localReg.user,
+        token: localReg.token,
+        requiresEmailVerification: false,
+        message: localReg.message,
+      };
     }
 
     try {
@@ -591,6 +622,17 @@ export const api = {
     }
     if (password.length < 6) {
       throw new Error('Password must be at least 6 characters long.');
+    }
+
+    if (!isFirebaseConfigured || !auth) {
+      if (clientStore.hasUserWithEmail(cleanEmail)) {
+        return clientStore.login(cleanEmail, password);
+      }
+      return clientStore.register({
+        name: cleanEmail.split('@')[0] || 'Student User',
+        email: cleanEmail,
+        password,
+      });
     }
 
     try {
@@ -674,9 +716,11 @@ export const api = {
     clearLegacyLocalStorage();
     clearProfileCache();
     clientStore.setCurrentUserId(null);
-    try {
-      await signOut(auth);
-    } catch {}
+    if (isFirebaseConfigured && auth) {
+      try {
+        await signOut(auth);
+      } catch {}
+    }
   },
 
   async getMe(forceRefresh = false): Promise<{ user: User }> {

@@ -61,6 +61,138 @@ export function roundMoney(num: number): number {
   return Math.round((num + Number.EPSILON) * 100) / 100;
 }
 
+// Pure-JS FIPS 180-4 SHA-256 for synchronous salted password hashing in browser localStorage fallback
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256Hex(input: string): string {
+  const utf8 = new TextEncoder().encode(input);
+  const bitLen = utf8.length * 8;
+  const paddedLen = (((utf8.length + 9 + 63) >> 6) << 6);
+  const bytes = new Uint8Array(paddedLen);
+  bytes.set(utf8);
+  bytes[utf8.length] = 0x80;
+  const view = new DataView(bytes.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 =
+        ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^
+        ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^
+        (w[i - 15] >>> 3);
+      const s1 =
+        ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^
+        ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^
+        (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((n) => n.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+function generateSaltHex(byteCount = 16): string {
+  const bytes = new Uint8Array(byteCount);
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < byteCount; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function constantTimeEquals(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+const CLIENT_HASH_PREFIX = 'sha256_v1';
+const CLIENT_HASH_ROUNDS = 2048;
+
+function stretchSaltedHash(password: string, salt: string, rounds = CLIENT_HASH_ROUNDS): string {
+  let digest = sha256Hex(`${salt}:${password}`);
+  for (let i = 1; i < rounds; i++) {
+    digest = sha256Hex(`${salt}:${digest}`);
+  }
+  return digest;
+}
+
+export function hashClientPassword(password: string): string {
+  const salt = generateSaltHex(16);
+  const digest = stretchSaltedHash(password, salt, CLIENT_HASH_ROUNDS);
+  return `${CLIENT_HASH_PREFIX}$${CLIENT_HASH_ROUNDS}$${salt}$${digest}`;
+}
+
+export function verifyClientPassword(
+  password: string,
+  storedHash: string
+): { valid: boolean; needsRehash: boolean } {
+  if (storedHash.startsWith(`${CLIENT_HASH_PREFIX}$`)) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 4) return { valid: false, needsRehash: false };
+    const rounds = Math.max(1, Math.min(100000, Number(parts[1]) || CLIENT_HASH_ROUNDS));
+    const salt = parts[2];
+    const expected = parts[3];
+    const actual = stretchSaltedHash(password, salt, rounds);
+    return { valid: constantTimeEquals(actual, expected), needsRehash: false };
+  }
+  // Legacy plaintext migration path: verify once and immediately upgrade to salted hash
+  return { valid: constantTimeEquals(storedHash, password), needsRehash: true };
+}
+
 /**
  * Returns a clean, production-ready schema with zero unowned or cross-account records.
  */
@@ -150,17 +282,13 @@ export class ClientStore {
   private enrichUserRole(user: User & { passwordHash?: string }): User {
     const safeUser = { ...user };
     delete safeUser.passwordHash;
-    const email = (safeUser.email || '').toLowerCase();
-    const isOwner =
-      email === 'costcurveexpensetracker@gmail.com' ||
-      email === 'mohamedarman536@gmail.com';
-    const isAdmin = isOwner || safeUser.role === 'admin' || safeUser.role === 'owner' || !!safeUser.isAdmin;
+    // Offline browser storage cannot verify email ownership; never auto-grant admin/owner privileges.
     return {
       ...safeUser,
       status: safeUser.status === 'suspended' ? 'suspended' : 'active',
-      role: isOwner ? 'owner' : isAdmin ? 'admin' : 'user',
-      isAdmin,
-      emailVerified: true,
+      role: 'user',
+      isAdmin: false,
+      emailVerified: false,
     };
   }
 
@@ -204,8 +332,13 @@ export class ClientStore {
     }
 
     if (user.passwordHash && password !== undefined) {
-      if (user.passwordHash !== password) {
+      const check = verifyClientPassword(password, user.passwordHash);
+      if (!check.valid) {
         throw new Error('Incorrect password. Please verify your credentials.');
+      }
+      if (check.needsRehash) {
+        user.passwordHash = hashClientPassword(password);
+        this.save();
       }
     }
 
@@ -245,10 +378,6 @@ export class ClientStore {
     const now = new Date();
     const newUserId = `usr_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
     const parsedBudget = data.monthlyBudget ? Math.max(0, Number(data.monthlyBudget)) : 15000;
-    const isOwner =
-      cleanEmail === 'costcurveexpensetracker@gmail.com' ||
-      cleanEmail === 'mohamedarman536@gmail.com';
-
     const newUser: User & { passwordHash?: string } = {
       id: newUserId,
       name: (data.name || '').trim() || cleanEmail.split('@')[0] || 'Student User',
@@ -261,12 +390,12 @@ export class ClientStore {
       collegeName: (data.collegeName || '').trim() || 'College / University',
       degreeSemester: (data.degreeSemester || '').trim() || 'Semester 1',
       status: 'active',
-      role: isOwner ? 'owner' : 'user',
-      isAdmin: isOwner,
-      emailVerified: true,
+      role: 'user',
+      isAdmin: false,
+      emailVerified: false,
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
-      passwordHash: data.password || undefined,
+      passwordHash: data.password ? hashClientPassword(data.password) : undefined,
     };
 
     this.db.users.push(newUser);
@@ -287,7 +416,17 @@ export class ClientStore {
     if (!user) throw new Error('Authentication required');
     const dbUser = this.db.users.find((u) => u.id === user.id);
     if (!dbUser) throw new Error('User not found');
-    Object.assign(dbUser, updates, { updatedAt: new Date().toISOString() });
+
+    if (typeof updates.name === 'string' && updates.name.trim()) dbUser.name = updates.name.trim().slice(0, 100);
+    if (typeof updates.currency === 'string' && updates.currency.trim()) dbUser.currency = updates.currency.trim().slice(0, 10);
+    if (updates.theme === 'dark' || updates.theme === 'light') dbUser.theme = updates.theme;
+    if (updates.monthlyBudget !== undefined) dbUser.monthlyBudget = Math.max(0, roundMoney(Number(updates.monthlyBudget)));
+    if (updates.semesterBudget !== undefined) dbUser.semesterBudget = Math.max(0, roundMoney(Number(updates.semesterBudget)));
+    if (typeof updates.semesterEndDate === 'string') dbUser.semesterEndDate = updates.semesterEndDate.slice(0, 32);
+    if (typeof updates.collegeName === 'string') dbUser.collegeName = updates.collegeName.trim().slice(0, 120);
+    if (typeof updates.degreeSemester === 'string') dbUser.degreeSemester = updates.degreeSemester.trim().slice(0, 120);
+    dbUser.updatedAt = new Date().toISOString();
+
     this.save();
     return { user: this.getCurrentUser()!, message: 'Profile updated' };
   }
@@ -296,10 +435,13 @@ export class ClientStore {
     if (!this.currentUserId) throw new Error('Authentication required');
     const dbUser = this.db.users.find((u) => u.id === this.currentUserId);
     if (!dbUser) throw new Error('User not found');
-    if (dbUser.passwordHash && dbUser.passwordHash !== currentPassword) {
-      throw new Error('Current password is incorrect.');
+    if (dbUser.passwordHash) {
+      const check = verifyClientPassword(currentPassword, dbUser.passwordHash);
+      if (!check.valid) {
+        throw new Error('Current password is incorrect.');
+      }
     }
-    dbUser.passwordHash = newPassword;
+    dbUser.passwordHash = hashClientPassword(newPassword);
     dbUser.updatedAt = new Date().toISOString();
     this.save();
     return { message: 'Password updated successfully' };
@@ -466,13 +608,24 @@ export class ClientStore {
     const tx = this.db.transactions.find((t) => t.id === id && t.userId === uid);
     if (!tx) throw new Error('Transaction not found or access denied.');
 
-    if (updates.categoryId && updates.categoryId !== tx.categoryId) {
-      const cat = this.getCategories().find((c) => c.id === updates.categoryId);
-      if (cat) updates.categoryName = cat.name;
-    }
-
-    Object.assign(tx, updates, { updatedAt: new Date().toISOString() });
     if (updates.amount !== undefined) tx.amount = roundMoney(Math.abs(Number(updates.amount)));
+    if (updates.kind === 'income' || updates.kind === 'expense') tx.kind = updates.kind;
+    if (typeof updates.categoryId === 'string' && updates.categoryId !== tx.categoryId) {
+      tx.categoryId = updates.categoryId;
+      const cat = this.getCategories().find((c) => c.id === updates.categoryId);
+      if (cat) tx.categoryName = cat.name;
+    } else if (typeof updates.categoryName === 'string') {
+      tx.categoryName = updates.categoryName.trim();
+    }
+    if (typeof updates.description === 'string') tx.description = updates.description.trim();
+    if (typeof updates.merchant === 'string') tx.merchant = updates.merchant.trim();
+    if (typeof updates.date === 'string') tx.date = updates.date;
+    if (updates.paymentMethod) tx.paymentMethod = updates.paymentMethod;
+    if (typeof updates.account === 'string') tx.account = updates.account;
+    if (typeof updates.notes === 'string') tx.notes = updates.notes;
+    if (Array.isArray(updates.tags)) tx.tags = updates.tags;
+    tx.updatedAt = new Date().toISOString();
+
     this.save();
     return tx;
   }
@@ -751,7 +904,13 @@ export class ClientStore {
 
     const split = this.db.splitExpenses.find((s) => s.id === id && s.userId === uid);
     if (!split) throw new Error('Split record not found or unauthorized.');
-    Object.assign(split, updates);
+    if (typeof updates.title === 'string' && updates.title.trim()) split.title = updates.title.trim();
+    if (updates.totalAmount !== undefined) split.totalAmount = roundMoney(Math.max(0, Number(updates.totalAmount)));
+    if (updates.userShare !== undefined) split.userShare = roundMoney(Math.max(0, Number(updates.userShare)));
+    if (typeof updates.paidBy === 'string' && updates.paidBy.trim()) split.paidBy = updates.paidBy.trim();
+    if (typeof updates.date === 'string') split.date = updates.date;
+    if (updates.status === 'pending' || updates.status === 'settled') split.status = updates.status;
+    if (Array.isArray(updates.participants)) split.participants = updates.participants;
     this.save();
     return split;
   }
@@ -795,7 +954,12 @@ export class ClientStore {
 
     const debt = this.db.debts.find((d) => d.id === id && d.userId === uid);
     if (!debt) throw new Error('Debt record not found or unauthorized.');
-    Object.assign(debt, updates);
+    if (typeof updates.personName === 'string' && updates.personName.trim()) debt.personName = updates.personName.trim();
+    if (updates.type === 'you_owe' || updates.type === 'owes_you') debt.type = updates.type;
+    if (updates.amount !== undefined) debt.amount = roundMoney(Math.max(0, Number(updates.amount)));
+    if (typeof updates.description === 'string') debt.description = updates.description.trim();
+    if (typeof updates.dueDate === 'string') debt.dueDate = updates.dueDate;
+    if (updates.status === 'pending' || updates.status === 'settled') debt.status = updates.status;
     this.save();
     return debt;
   }

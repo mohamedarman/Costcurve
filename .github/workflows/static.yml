@@ -53,6 +53,17 @@ jobs:
           VITE_FIREBASE_FIRESTORE_DATABASE_ID: ${{ secrets.VITE_FIREBASE_FIRESTORE_DATABASE_ID }}
           VITE_OWNER_ADMIN_EMAIL: costcurveexpensetracker@gmail.com
 
+      - name: Verify Production Bundle Security
+        run: |
+          if find dist -name '*.map' | grep -q .; then
+            echo "ERROR: Source maps found in production dist/" >&2
+            exit 1
+          fi
+          if grep -rnE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|GEMINI_API_KEY|SECRET_KEY|StudentPass123!' dist/; then
+            echo "ERROR: Potential private secret detected in production dist/" >&2
+            exit 1
+          fi
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 

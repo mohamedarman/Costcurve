@@ -535,3 +535,114 @@ describe('5. Multi-User End-to-End Account Isolation & Zero Leakage', () => {
     db.deleteUser(user2.id);
   });
 });
+
+describe('6. Security Regression Tests (Audit Verification)', () => {
+  test('ClientStore hashes passwords with random salt instead of storing plaintext and blocks privilege escalation', async () => {
+    const { ClientStore, hashClientPassword, verifyClientPassword } = await import('../src/clientStore.ts');
+
+    const rawPw = 'MyVerySecretPass!2026';
+    const hash1 = hashClientPassword(rawPw);
+    const hash2 = hashClientPassword(rawPw);
+
+    assert.ok(hash1.startsWith('sha256_v1$'), 'Hash must use versioned salted format');
+    assert.notStrictEqual(hash1, rawPw, 'Stored hash must never equal plaintext password');
+    assert.notStrictEqual(hash1, hash2, 'Each password hash must use a unique random salt');
+    assert.strictEqual(verifyClientPassword(rawPw, hash1).valid, true, 'Valid password must verify');
+    assert.strictEqual(verifyClientPassword('WrongPass!', hash1).valid, false, 'Wrong password must fail');
+
+    // Verify owner email cannot self-elevate to admin in unverified offline ClientStore
+    const store = new ClientStore();
+    const reg = store.register({
+      name: 'Offline Attempt',
+      email: 'costcurveexpensetracker@gmail.com',
+      password: rawPw,
+    });
+    assert.strictEqual(reg.user.isAdmin, false, 'Offline registration must not grant admin privileges');
+    assert.strictEqual(reg.user.role, 'user', 'Offline registration must assign user role');
+
+    // Attempt mass-assignment privilege escalation via updateProfile
+    const updated = store.updateProfile({
+      name: 'Renamed Student',
+      role: 'owner',
+      isAdmin: true,
+      status: 'suspended',
+    } as any);
+    assert.strictEqual(updated.user.name, 'Renamed Student');
+    assert.strictEqual(updated.user.isAdmin, false, 'updateProfile must block isAdmin mass assignment');
+    assert.strictEqual(updated.user.role, 'user', 'updateProfile must block role mass assignment');
+    assert.strictEqual(updated.user.status, 'active', 'updateProfile must block status mass assignment');
+  });
+
+  test('server db updateSplit and updateDebt reject immutable id/userId mass assignment', () => {
+    const ownerId = 'sec-mass-assign-owner';
+    const split = db.createSplit(ownerId, {
+      title: 'Lab Pizza',
+      totalAmount: 900,
+      userShare: 300,
+      date: '2026-11-01',
+      paidBy: 'Owner',
+      status: 'pending',
+      participants: [],
+    });
+
+    const updatedSplit = db.updateSplit(ownerId, split.id, {
+      id: 'hijacked-id',
+      userId: 'other-victim-id',
+      status: 'settled',
+    } as any);
+
+    assert.ok(updatedSplit !== null);
+    assert.strictEqual(updatedSplit?.id, split.id, 'Split id must remain immutable');
+    assert.strictEqual(updatedSplit?.userId, ownerId, 'Split userId must remain immutable');
+    assert.strictEqual(updatedSplit?.status, 'settled');
+
+    const debt = db.createDebt(ownerId, {
+      personName: 'Peer',
+      type: 'owes_you',
+      amount: 250,
+      description: 'Bus fare',
+      dueDate: '2026-11-10',
+      status: 'pending',
+    });
+
+    const updatedDebt = db.updateDebt(ownerId, debt.id, {
+      id: 'hijacked-debt-id',
+      userId: 'other-victim-id',
+      createdAt: '1999-01-01T00:00:00.000Z',
+      status: 'settled',
+    } as any);
+
+    assert.ok(updatedDebt !== null);
+    assert.strictEqual(updatedDebt?.id, debt.id, 'Debt id must remain immutable');
+    assert.strictEqual(updatedDebt?.userId, ownerId, 'Debt userId must remain immutable');
+    assert.strictEqual(updatedDebt?.createdAt, debt.createdAt, 'Debt createdAt must remain immutable');
+    assert.strictEqual(updatedDebt?.status, 'settled');
+
+    db.deleteSplit(ownerId, split.id);
+    db.deleteDebt(ownerId, debt.id);
+  });
+
+  test('session token verification rejects forged tokens signed with legacy hardcoded secret', async () => {
+    const crypto = await import('crypto');
+    const payloadStr = Buffer.from(
+      JSON.stringify({
+        userId: 'victim-admin-uid',
+        email: 'victim@college.edu',
+        name: 'Victim',
+        exp: Date.now() + 60_000,
+      })
+    ).toString('base64url');
+    const legacyForgedSig = crypto
+      .createHmac('sha256', 'student-expense-tracker-secure-secret-key-prod-2026')
+      .update(payloadStr)
+      .digest('base64url');
+    const forgedToken = `${payloadStr}.${legacyForgedSig}`;
+
+    assert.strictEqual(
+      verifyToken(forgedToken),
+      null,
+      'Forged token signed with removed legacy fallback secret must be rejected'
+    );
+  });
+});
+

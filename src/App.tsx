@@ -33,7 +33,7 @@ import {
   TransactionKind,
 } from './types.ts';
 import { api, clearLegacyLocalStorage, ensureUserProfileInFirestore } from './api.ts';
-import { auth, getRedirectResult } from './firebase.ts';
+import { auth, getRedirectResult, isFirebaseConfigured } from './firebase.ts';
 import { clientStore } from './clientStore.ts';
 
 export default function App() {
@@ -77,6 +77,25 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.add('dark');
     clearLegacyLocalStorage();
+
+    if (!isFirebaseConfigured || !auth) {
+      const localUser = clientStore.getCurrentUser();
+      if (localUser) {
+        setUser(localUser);
+        setCurrency(localUser.currency || '₹');
+        if (localUser.theme === 'light') {
+          document.documentElement.classList.remove('dark');
+        } else {
+          document.documentElement.classList.add('dark');
+        }
+      } else {
+        setUser(null);
+        clearUserDataState();
+        setCurrentTab('dashboard');
+      }
+      setLoadingAuth(false);
+      return;
+    }
 
     // Handle redirect result if mobile browser used signInWithRedirect
     getRedirectResult(auth)

@@ -176,14 +176,14 @@ app.put('/api/auth/profile', authenticateToken, (req: AuthenticatedRequest, res:
     const { name, currency, theme, monthlyBudget, semesterBudget, semesterEndDate, collegeName, degreeSemester } = req.body;
     const updates: Partial<User> = {};
 
-    if (name && typeof name === 'string') updates.name = name.trim();
-    if (currency && typeof currency === 'string') updates.currency = currency.trim();
+    if (typeof name === 'string' && name.trim()) updates.name = name.trim().slice(0, 100);
+    if (typeof currency === 'string' && currency.trim()) updates.currency = currency.trim().slice(0, 10);
     if (theme === 'dark' || theme === 'light') updates.theme = theme;
-    if (monthlyBudget !== undefined) updates.monthlyBudget = roundMoney(monthlyBudget);
-    if (semesterBudget !== undefined) updates.semesterBudget = roundMoney(semesterBudget);
-    if (semesterEndDate && typeof semesterEndDate === 'string') updates.semesterEndDate = semesterEndDate;
-    if (collegeName !== undefined) updates.collegeName = collegeName.trim();
-    if (degreeSemester !== undefined) updates.degreeSemester = degreeSemester.trim();
+    if (monthlyBudget !== undefined) updates.monthlyBudget = Math.max(0, roundMoney(monthlyBudget));
+    if (semesterBudget !== undefined) updates.semesterBudget = Math.max(0, roundMoney(semesterBudget));
+    if (typeof semesterEndDate === 'string' && semesterEndDate.trim()) updates.semesterEndDate = semesterEndDate.trim().slice(0, 32);
+    if (typeof collegeName === 'string') updates.collegeName = collegeName.trim().slice(0, 120);
+    if (typeof degreeSemester === 'string') updates.degreeSemester = degreeSemester.trim().slice(0, 120);
 
     const updated = db.updateUser(req.user!.id, updates);
     if (!updated) return res.status(404).json({ error: 'User not found.' });
@@ -839,7 +839,23 @@ app.post('/api/splits', authenticateToken, (req: AuthenticatedRequest, res: Resp
 });
 
 app.put('/api/splits/:id', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
-  const updated = db.updateSplit(req.user!.id, req.params.id, req.body);
+  const { title, totalAmount, userShare, paidBy, status, participants, date } = req.body || {};
+  const updates: Record<string, unknown> = {};
+  if (typeof title === 'string' && title.trim()) updates.title = title.trim().slice(0, 120);
+  if (totalAmount !== undefined) updates.totalAmount = Math.max(0, roundMoney(totalAmount));
+  if (userShare !== undefined) updates.userShare = Math.max(0, roundMoney(userShare));
+  if (typeof paidBy === 'string' && paidBy.trim()) updates.paidBy = paidBy.trim().slice(0, 100);
+  if (typeof date === 'string' && date.trim()) updates.date = date.trim().slice(0, 32);
+  if (status === 'pending' || status === 'settled') updates.status = status;
+  if (Array.isArray(participants)) {
+    updates.participants = participants.slice(0, 20).map((p: any) => ({
+      name: typeof p?.name === 'string' ? p.name.trim().slice(0, 80) : 'Classmate',
+      amount: Math.max(0, roundMoney(p?.amount ?? 0)),
+      settled: Boolean(p?.settled),
+    }));
+  }
+
+  const updated = db.updateSplit(req.user!.id, req.params.id, updates);
   if (!updated) return res.status(404).json({ error: 'Split not found.' });
   res.json({ split: updated });
 });
@@ -877,7 +893,16 @@ app.post('/api/debts', authenticateToken, (req: AuthenticatedRequest, res: Respo
 });
 
 app.put('/api/debts/:id', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
-  const updated = db.updateDebt(req.user!.id, req.params.id, req.body);
+  const { personName, type, amount, description, dueDate, status } = req.body || {};
+  const updates: Record<string, unknown> = {};
+  if (typeof personName === 'string' && personName.trim()) updates.personName = personName.trim().slice(0, 100);
+  if (type === 'you_owe' || type === 'owes_you') updates.type = type;
+  if (amount !== undefined) updates.amount = Math.max(0, roundMoney(amount));
+  if (typeof description === 'string') updates.description = description.trim().slice(0, 200);
+  if (typeof dueDate === 'string') updates.dueDate = dueDate.trim().slice(0, 32);
+  if (status === 'pending' || status === 'settled') updates.status = status;
+
+  const updated = db.updateDebt(req.user!.id, req.params.id, updates);
   if (!updated) return res.status(404).json({ error: 'Debt record not found.' });
   res.json({ debt: updated });
 });

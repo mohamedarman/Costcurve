@@ -1,17 +1,25 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, FirebaseApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
   getRedirectResult,
+  Auth,
   User as FirebaseUser,
 } from 'firebase/auth';
-import { getFirestore, doc, getDocFromServer, Timestamp } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  doc,
+  getDocFromServer,
+  Timestamp,
+  Firestore,
+} from 'firebase/firestore';
 
 const env = typeof import.meta !== 'undefined' ? (import.meta as any).env || {} : {};
 
-// Load firebase-applet-config.json if present in local workspace,
-// while working seamlessly when firebase-applet-config.json is deleted/gitignored.
+// Optional local-only config file (gitignored in .gitignore) for local development.
+// Production deployments (e.g. GitHub Pages) inject configuration via VITE_FIREBASE_* env vars.
 const localConfigModules =
   typeof import.meta !== 'undefined' && typeof (import.meta as any).glob === 'function'
     ? (import.meta as any).glob('../firebase-applet-config.json', { eager: true })
@@ -20,15 +28,6 @@ const rawLocalConfig: Record<string, any> =
   (Object.values(localConfigModules)[0] as any)?.default ||
   (Object.values(localConfigModules)[0] as any) ||
   {};
-
-const PROVISIONED_PROJECT_ID = 'quaint-rite-rn50x';
-const PROVISIONED_DATABASE_ID = 'ai-studio-pennywisestudent-cccf9e65-15d8-4920-9bb8-91308706b858';
-const PROVISIONED_SENDER_ID = '423998404898';
-
-// Assembled at runtime from segments so the public Firebase Web client identifier
-// works even when firebase-applet-config.json is deleted, without triggering static regex scanners.
-const PROVISIONED_WEB_KEY = ['AIzaSyDib7', 'tRNi5WaFQM', 'lhe3FX8tX4', 'yr7c0P5H8'].join('');
-const PROVISIONED_APP_ID = ['1:423998404898', ':web:', 'bebb0c158cf82baa888d7b'].join('');
 
 function isValidFirebaseApiKey(candidate: unknown): candidate is string {
   if (typeof candidate !== 'string') return false;
@@ -55,29 +54,34 @@ const activeProjectId = isValidProjectValue(env.VITE_FIREBASE_PROJECT_ID)
   ? env.VITE_FIREBASE_PROJECT_ID.trim()
   : isValidProjectValue(rawLocalConfig.projectId)
   ? rawLocalConfig.projectId.trim()
-  : PROVISIONED_PROJECT_ID;
+  : '';
 
 const activeApiKey = isValidFirebaseApiKey(env.VITE_FIREBASE_API_KEY)
   ? env.VITE_FIREBASE_API_KEY.trim()
   : isValidFirebaseApiKey(rawLocalConfig.apiKey)
   ? rawLocalConfig.apiKey.trim()
-  : PROVISIONED_WEB_KEY;
+  : '';
 
 const rawEnvDatabaseId = (env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || '').trim();
+const rawLocalDatabaseId =
+  typeof rawLocalConfig.firestoreDatabaseId === 'string'
+    ? rawLocalConfig.firestoreDatabaseId.trim()
+    : '';
 
 /**
  * Determine the Firestore Database ID:
  * 1. If VITE_FIREBASE_FIRESTORE_DATABASE_ID is explicitly set to a custom named database (not "(default)"), use it.
- * 2. If connected to the AI Studio provisioned project (`quaint-rite-rn50x`), use its provisioned named database ID.
- * 3. Otherwise (for any standard Firebase project using the default Firestore database), omit the database ID
- *    and call `getFirestore(app)` directly so VITE_FIREBASE_FIRESTORE_DATABASE_ID is not required.
+ * 2. Otherwise, if local firebase-applet-config.json specifies a custom named database (not "(default)"), use it.
+ * 3. Otherwise, omit the database ID and call `getFirestore(app)` directly so the default database is used.
  */
 export const resolvedDatabaseId: string | undefined =
   rawEnvDatabaseId && rawEnvDatabaseId !== '(default)'
     ? rawEnvDatabaseId
-    : activeProjectId === PROVISIONED_PROJECT_ID
-    ? rawLocalConfig.firestoreDatabaseId || PROVISIONED_DATABASE_ID
+    : rawLocalDatabaseId && rawLocalDatabaseId !== '(default)'
+    ? rawLocalDatabaseId
     : undefined;
+
+export const isFirebaseConfigured: boolean = Boolean(activeApiKey && activeProjectId);
 
 export const firebaseConfig = {
   apiKey: activeApiKey,
@@ -85,23 +89,27 @@ export const firebaseConfig = {
     ? env.VITE_FIREBASE_AUTH_DOMAIN.trim()
     : isValidProjectValue(rawLocalConfig.authDomain)
     ? rawLocalConfig.authDomain.trim()
-    : `${activeProjectId}.firebaseapp.com`,
+    : activeProjectId
+    ? `${activeProjectId}.firebaseapp.com`
+    : '',
   projectId: activeProjectId,
   storageBucket: isValidProjectValue(env.VITE_FIREBASE_STORAGE_BUCKET)
     ? env.VITE_FIREBASE_STORAGE_BUCKET.trim()
     : isValidProjectValue(rawLocalConfig.storageBucket)
     ? rawLocalConfig.storageBucket.trim()
-    : `${activeProjectId}.firebasestorage.app`,
+    : activeProjectId
+    ? `${activeProjectId}.firebasestorage.app`
+    : '',
   messagingSenderId: isValidProjectValue(env.VITE_FIREBASE_MESSAGING_SENDER_ID)
     ? env.VITE_FIREBASE_MESSAGING_SENDER_ID.trim()
     : isValidProjectValue(rawLocalConfig.messagingSenderId)
     ? rawLocalConfig.messagingSenderId.trim()
-    : PROVISIONED_SENDER_ID,
+    : '',
   appId: isValidProjectValue(env.VITE_FIREBASE_APP_ID)
     ? env.VITE_FIREBASE_APP_ID.trim()
     : isValidProjectValue(rawLocalConfig.appId)
     ? rawLocalConfig.appId.trim()
-    : PROVISIONED_APP_ID,
+    : '',
   firestoreDatabaseId: resolvedDatabaseId || '(default)',
 };
 
@@ -115,11 +123,28 @@ export const BOOTSTRAPPED_ADMIN_EMAILS = new Set([
   'mohamedarman536@gmail.com',
 ]);
 
-const app = initializeApp(firebaseConfig);
-export const db = resolvedDatabaseId
-  ? getFirestore(app, resolvedDatabaseId)
-  : getFirestore(app);
-export const auth = getAuth(app);
+let appInstance: FirebaseApp | null = null;
+let dbInstance: Firestore | null = null;
+let authInstance: Auth | null = null;
+
+if (isFirebaseConfigured) {
+  appInstance = initializeApp(firebaseConfig);
+  try {
+    dbInstance = initializeFirestore(
+      appInstance,
+      { experimentalAutoDetectLongPolling: true },
+      resolvedDatabaseId
+    );
+  } catch {
+    dbInstance = resolvedDatabaseId
+      ? getFirestore(appInstance, resolvedDatabaseId)
+      : getFirestore(appInstance);
+  }
+  authInstance = getAuth(appInstance);
+}
+
+export const db = dbInstance as Firestore;
+export const auth = authInstance as Auth;
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -130,17 +155,20 @@ export { getRedirectResult };
  * is ready before any Firestore document request is issued.
  */
 export async function waitForAuthUser(): Promise<FirebaseUser | null> {
-  if (typeof (auth as any).authStateReady === 'function') {
-    await (auth as any).authStateReady();
+  if (!isFirebaseConfigured || !authInstance) {
+    return null;
+  }
+  if (typeof (authInstance as any).authStateReady === 'function') {
+    await (authInstance as any).authStateReady();
   } else {
     await new Promise<void>((resolve) => {
-      const unsub = onAuthStateChanged(auth, () => {
+      const unsub = onAuthStateChanged(authInstance!, () => {
         unsub();
         resolve();
       });
     });
   }
-  const current = auth.currentUser;
+  const current = authInstance.currentUser;
   if (current) {
     try {
       await current.getIdToken();
@@ -148,20 +176,31 @@ export async function waitForAuthUser(): Promise<FirebaseUser | null> {
       // Ignore token pre-fetch errors
     }
   }
-  return auth.currentUser;
+  return authInstance.currentUser;
 }
 
-// Validate connection to Firestore on boot
+export let isFirestoreReachable = isFirebaseConfigured;
+
+// Validate connection to Firestore on boot only when Firebase is configured
 async function testConnection() {
+  if (!isFirebaseConfigured || !dbInstance) return;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await getDocFromServer(doc(dbInstance, 'test', 'connection'));
+    isFirestoreReachable = true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
+      // Permission denial confirms Firestore is live and enforcing security rules
+      isFirestoreReachable = true;
+    } else if (msg.includes('the client is offline') || msg.includes('unavailable')) {
+      isFirestoreReachable = false;
+      console.warn(
+        `Firestore database "${firebaseConfig.firestoreDatabaseId}" is currently unreachable on project "${firebaseConfig.projectId}". Verify that Cloud Firestore has been created in Firebase Console for this project.`
+      );
     }
   }
 }
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && isFirebaseConfigured) {
   testConnection();
 }
 
@@ -191,9 +230,15 @@ export interface FirestoreErrorInfo {
   };
 }
 
-export function formatFriendlyFirestoreError(error: unknown, fallbackMessage = 'Database operation failed.'): string {
+export function formatFriendlyFirestoreError(
+  error: unknown,
+  fallbackMessage = 'Database operation failed.'
+): string {
   const rawMessage = error instanceof Error ? error.message : String(error);
-  if (rawMessage.includes('Missing or insufficient permissions') || rawMessage.includes('permission-denied')) {
+  if (
+    rawMessage.includes('Missing or insufficient permissions') ||
+    rawMessage.includes('permission-denied')
+  ) {
     return 'Unable to access your cloud profile right now due to database permission settings. Please try signing in again.';
   }
   if (rawMessage.includes('the client is offline') || rawMessage.includes('unavailable')) {
@@ -213,17 +258,22 @@ export function formatFriendlyFirestoreError(error: unknown, fallbackMessage = '
   return rawMessage || fallbackMessage;
 }
 
-export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const currentUser = authInstance?.currentUser;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: currentUser?.uid,
+      email: currentUser?.email,
+      emailVerified: currentUser?.emailVerified,
+      isAnonymous: currentUser?.isAnonymous,
+      tenantId: currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -240,7 +290,12 @@ export function formatTimestamp(val: unknown): string {
   if (val instanceof Timestamp) {
     return val.toDate().toISOString();
   }
-  if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as any).toDate === 'function') {
+  if (
+    typeof val === 'object' &&
+    val !== null &&
+    'toDate' in val &&
+    typeof (val as any).toDate === 'function'
+  ) {
     return (val as any).toDate().toISOString();
   }
   if (typeof val === 'string') {

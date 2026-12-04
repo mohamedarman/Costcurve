@@ -41,7 +41,23 @@ if (document.getElementById('monthlyChart')) {
 if (document.getElementById('categoryChart')) {
   const palette = ['#1c2b40','#77c9a6','#f3c779','#b4a2e8','#f29b8f','#7ca8dd','#9eacb9','#e7a9ce'];
   new Chart(document.getElementById('categoryChart'), { type: 'doughnut', data: { labels: categoryData, datasets: [{ data: categoryValues, backgroundColor: palette, borderWidth: 0, hoverOffset: 5 }] }, options: { cutout: '72%', plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => c.label + ': ' + moneyFmt(c.raw) } } }, maintainAspectRatio: false } });
-  document.getElementById('categoryLegend').innerHTML = categoryData.map((name,i) => `<div class="legend-row"><span class="legend-dot" style="background:${palette[i%palette.length]}"></span><span>${name}</span><strong>${moneyFmt(categoryValues[i])}</strong></div>`).join('');
+  const legendEl = document.getElementById('categoryLegend');
+  if (legendEl) {
+    legendEl.replaceChildren();
+    categoryData.forEach((name, i) => {
+      const row = document.createElement('div');
+      row.className = 'legend-row';
+      const dot = document.createElement('span');
+      dot.className = 'legend-dot';
+      dot.style.background = palette[i % palette.length];
+      const label = document.createElement('span');
+      label.textContent = String(name);
+      const amount = document.createElement('strong');
+      amount.textContent = moneyFmt(categoryValues[i]);
+      row.append(dot, label, amount);
+      legendEl.appendChild(row);
+    });
+  }
 }
 </script>
 {% endblock %}
