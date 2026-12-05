@@ -28,6 +28,7 @@ import {
   auth,
   db,
   googleProvider,
+  firebaseConfig,
   isFirebaseConfigured,
   BOOTSTRAPPED_ADMIN_EMAILS,
   OperationType,
@@ -506,8 +507,9 @@ export const api = {
       }
       if (code === 'auth/unauthorized-domain') {
         const domain = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        const projectHint = firebaseConfig.projectId ? ` (project: ${firebaseConfig.projectId})` : '';
         throw new Error(
-          `Google Sign-In popup require "${domain}" to be listed in Firebase Console → Authentication → Settings → Authorized domains. You can sign in using your email & password below right now.`
+          `Google Sign-In requires "${domain}" to be added under Firebase Console${projectHint} → Authentication → Settings → Authorized domains. You can also sign in with email and password below right now.`
         );
       }
       throw err;
