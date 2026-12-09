@@ -14,6 +14,28 @@ export default defineConfig(() => {
     },
     build: {
       sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return;
+            if (id.includes('firebase/firestore') || id.includes('@firebase/firestore')) {
+              return 'vendor-firebase-firestore';
+            }
+            if (id.includes('firebase/auth') || id.includes('@firebase/auth')) {
+              return 'vendor-firebase-auth';
+            }
+            if (id.includes('firebase') || id.includes('@firebase')) {
+              return 'vendor-firebase-core';
+            }
+            if (id.includes('lucide-react')) {
+              return 'vendor-icons';
+            }
+            if (id.includes('react-dom') || id.includes('react')) {
+              return 'vendor-react';
+            }
+          },
+        },
+      },
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

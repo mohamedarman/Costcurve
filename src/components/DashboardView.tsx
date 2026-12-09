@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -15,6 +15,9 @@ import {
   FinancialInsight,
 } from '../types.ts';
 import { NavTab } from './Sidebar.tsx';
+import { ChartSkeleton } from './AppSkeleton.tsx';
+
+const MonthlyCashflowChart = lazy(() => import('./MonthlyCashflowChart.tsx'));
 
 interface DashboardViewProps {
   user: User;
@@ -25,6 +28,7 @@ interface DashboardViewProps {
   goals: SavingsGoal[];
   analytics: AnalyticsResponse | null;
   insights: FinancialInsight[];
+  isLoadingData?: boolean;
   onOpenAddTx: (defaultKind?: 'expense' | 'income') => void;
   onNavigateTab: (tab: NavTab) => void;
   onLogRecurring: (id: string) => void;
@@ -38,6 +42,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   recurring,
   goals,
   analytics,
+  isLoadingData = false,
   onOpenAddTx,
   onNavigateTab,
   onLogRecurring,
@@ -268,61 +273,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
 
-          <div className="relative h-[240px] flex flex-col justify-end pt-4 min-w-0">
-            {/* Muted Horizontal Gridlines */}
-            <div className="absolute inset-x-0 top-4 bottom-7 flex flex-col justify-between pointer-events-none">
-              <div className="border-b border-dashed hairline-border w-full" />
-              <div className="border-b border-dashed hairline-border w-full" />
-              <div className="border-b border-dashed hairline-border w-full" />
-              <div className="border-b hairline-border w-full" />
-            </div>
-
-            {analytics?.monthlyTrends && analytics.monthlyTrends.length > 0 ? (
-              <div className="relative z-10 flex items-end justify-between gap-1.5 sm:gap-4 h-[196px] px-1 sm:px-2 min-w-0">
-                {analytics.monthlyTrends.map((m, idx) => {
-                  const isCurrent = idx === analytics.monthlyTrends.length - 1;
-                  const maxVal = Math.max(
-                    ...analytics.monthlyTrends.map((t) => Math.max(t.income, t.expense)),
-                    1000
-                  );
-                  const incHeight = Math.max(4, Math.round((m.income / maxVal) * 168));
-                  const expHeight = Math.max(4, Math.round((m.expense / maxVal) * 168));
-
-                  return (
-                    <div key={idx} className="flex-1 min-w-0 flex flex-col items-center gap-2">
-                      <div className="w-full flex items-end justify-center gap-1 sm:gap-1.5 h-[172px]">
-                        <div
-                          className="w-2.5 sm:w-4 rounded-t-[3px] bg-[var(--bg-raised)] border border-[var(--border-strong)] transition-opacity hover:opacity-80"
-                          style={{ height: `${incHeight}px` }}
-                          title={`${m.label} income: ${currency}${Math.round(m.income).toLocaleString()}`}
-                        />
-                        <div
-                          className={`w-2.5 sm:w-4 rounded-t-[3px] transition-opacity hover:opacity-90 ${
-                            isCurrent
-                              ? 'bg-[var(--accent)]'
-                              : 'bg-[var(--text-muted)] opacity-45'
-                          }`}
-                          style={{ height: `${expHeight}px` }}
-                          title={`${m.label} expense: ${currency}${Math.round(m.expense).toLocaleString()}`}
-                        />
-                      </div>
-                      <span
-                        className={`text-[11px] sm:text-[12px] font-mono tabular-nums truncate max-w-full ${
-                          isCurrent ? 'text-ink-primary font-medium' : 'text-ink-muted'
-                        }`}
-                      >
-                        {m.label}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="h-full flex items-center justify-center text-[13px] text-ink-muted">
-                No monthly cashflow history recorded yet
-              </div>
-            )}
-          </div>
+          <Suspense fallback={<ChartSkeleton />}>
+            <MonthlyCashflowChart
+              monthlyTrends={analytics?.monthlyTrends}
+              currency={currency}
+              isLoading={isLoadingData}
+            />
+          </Suspense>
         </div>
 
         {/* Secondary Data Block: Ranked Category Share List */}
@@ -401,7 +358,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           </div>
 
-          {recentTransactions.length > 0 ? (
+          {isLoadingData && recentTransactions.length === 0 ? (
+            <div className="space-y-2.5 py-2" aria-busy="true">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <div key={i} className="h-9 rounded-lg bg-[var(--bg-raised)]/70 animate-pulse" />
+              ))}
+            </div>
+          ) : recentTransactions.length > 0 ? (
             <div className="divide-y hairline-divide">
               {recentTransactions.map((tx) => (
                 <div

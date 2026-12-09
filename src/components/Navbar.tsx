@@ -48,6 +48,10 @@ export const Navbar: React.FC<NavbarProps> = ({
           <img
             src={logo}
             alt="CostCurve"
+            width={24}
+            height={24}
+            loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             className="w-6 h-6 rounded-md object-contain shrink-0"
           />

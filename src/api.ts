@@ -15,7 +15,9 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromCache,
   getDocs,
+  limit,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -37,7 +39,17 @@ import {
   sanitizeId,
   sanitizeString,
   waitForAuthUser,
+  withFirestoreRetry,
+  reportFirestoreErrorState,
 } from './firebase.ts';
+import {
+  QUERY_LIMITS,
+  getCachedUserProfile,
+  saveCachedUserProfile,
+  clearCachedUserProfile,
+  getLiveSnapshotCache,
+  stopFirestoreSync,
+} from './firestoreSync.ts';
 import {
   User,
   AdminRecord,
@@ -74,6 +86,7 @@ const cachedUserProfiles = new Map<string, User>();
 export function clearProfileCache() {
   inflightProfilePromises.clear();
   cachedUserProfiles.clear();
+  clearCachedUserProfile();
 }
 
 // Clean up only legacy pre-v4 demo storage keys while preserving active clientStore v4 accounts
@@ -155,6 +168,25 @@ const ALLOWED_FREQUENCIES: RecurringFrequency[] = [
   'semester',
   'yearly',
 ];
+
+export function buildInstantUserFromAuth(
+  fbUser: FirebaseUser,
+  defaults?: {
+    name?: string;
+    collegeName?: string;
+    degreeSemester?: string;
+    monthlyBudget?: number;
+    currency?: string;
+  }
+): User {
+  const cached = !defaults ? getCachedUserProfile(fbUser.uid) : null;
+  if (cached) {
+    return cached;
+  }
+  const email = (fbUser.email || '').toLowerCase();
+  const isOwner = Boolean(fbUser.emailVerified && BOOTSTRAPPED_ADMIN_EMAILS.has(email));
+  return buildFallbackUserFromAuth(fbUser, isOwner, isOwner, defaults);
+}
 
 function buildFallbackUserFromAuth(
   fbUser: FirebaseUser,
@@ -269,7 +301,26 @@ export async function ensureUserProfileInFirestore(
   }
 
   const promise = (async (): Promise<User> => {
-    // 1. Ensure Firebase Auth token is attached before hitting Firestore
+    const uid = sanitizeId(fbUser.uid);
+    const userRef = doc(db, 'users', uid);
+
+    // 1. Check IndexedDB persistent cache first for instant zero-latency hydration
+    if (!defaults) {
+      try {
+        const cachedSnap = await getDocFromCache(userRef);
+        if (cachedSnap.exists()) {
+          const email = (fbUser.email || '').toLowerCase();
+          const isOwner = Boolean(fbUser.emailVerified && BOOTSTRAPPED_ADMIN_EMAILS.has(email));
+          const cachedUser = mapDocToUser(uid, cachedSnap.data(), isOwner, isOwner);
+          cachedUserProfiles.set(fbUser.uid, cachedUser);
+          saveCachedUserProfile(cachedUser);
+        }
+      } catch {
+        // Cache miss — continue to server fetch
+      }
+    }
+
+    // 2. Ensure Firebase Auth token is attached before hitting Firestore
     try {
       await fbUser.getIdToken();
     } catch {
@@ -277,21 +328,25 @@ export async function ensureUserProfileInFirestore(
     }
 
     const { isAdmin, isOwner } = await checkAdminStatus(fbUser);
-    const uid = sanitizeId(fbUser.uid);
-    const userRef = doc(db, 'users', uid);
 
-    // 2. Read users/{uid}, retrying once with a forced token refresh if needed
+    // 3. Read users/{uid} with bounded retry, falling back gracefully when offline/unavailable
     let snap = null;
     try {
-      snap = await getDoc(userRef);
+      snap = await withFirestoreRetry(() => getDoc(userRef), { maxRetries: 1, baseDelayMs: 300 });
     } catch (firstErr) {
+      reportFirestoreErrorState(firstErr);
       try {
         await fbUser.getIdToken(true);
         snap = await getDoc(userRef);
       } catch (retryErr) {
-        console.warn('Could not read user document from Firestore, using authenticated session fallback:', retryErr);
-        const fallback = buildFallbackUserFromAuth(fbUser, isAdmin, isOwner, defaults);
+        reportFirestoreErrorState(retryErr);
+        console.warn('Could not read user document from Firestore, using cached/session profile:', retryErr);
+        const fallback =
+          cachedUserProfiles.get(fbUser.uid) ||
+          getCachedUserProfile(fbUser.uid) ||
+          buildFallbackUserFromAuth(fbUser, isAdmin, isOwner, defaults);
         cachedUserProfiles.set(fbUser.uid, fallback);
+        saveCachedUserProfile(fallback);
         return fallback;
       }
     }
@@ -299,10 +354,11 @@ export async function ensureUserProfileInFirestore(
     if (snap && snap.exists()) {
       const existingUser = mapDocToUser(uid, snap.data(), isAdmin, isOwner);
       cachedUserProfiles.set(fbUser.uid, existingUser);
+      saveCachedUserProfile(existingUser);
       return existingUser;
     }
 
-    // 3. First-time sign-in: users/{uid} does not exist yet -> create it safely
+    // 4. First-time sign-in: users/{uid} does not exist yet -> create it safely
     const nowYear = new Date().getFullYear();
     const parsedBudget =
       defaults?.monthlyBudget !== undefined
@@ -330,12 +386,13 @@ export async function ensureUserProfileInFirestore(
     };
 
     try {
-      await setDoc(userRef, newProfilePayload);
+      await withFirestoreRetry(() => setDoc(userRef, newProfilePayload), { maxRetries: 1 });
     } catch (createErr) {
+      reportFirestoreErrorState(createErr);
       console.warn('Could not create initial user profile document in Firestore:', createErr);
     }
 
-    // 4. If verified bootstrapped owner, ensure their /admins/{uid} entry exists
+    // 5. If verified bootstrapped owner, ensure their /admins/{uid} entry exists
     if (isOwner && fbUser.emailVerified) {
       try {
         const adminRef = doc(db, 'admins', uid);
@@ -366,6 +423,7 @@ export async function ensureUserProfileInFirestore(
       isOwner
     );
     cachedUserProfiles.set(fbUser.uid, createdUser);
+    saveCachedUserProfile(createdUser);
     return createdUser;
   })();
 
@@ -378,10 +436,18 @@ export async function ensureUserProfileInFirestore(
 }
 
 async function fetchUserTransactionsRaw(uid: string): Promise<Transaction[]> {
+  const live = getLiveSnapshotCache(uid);
+  if (live && live.loadedCollections.transactions) {
+    return live.transactions;
+  }
   const path = 'transactions';
   try {
-    const q = query(collection(db, path), where('userId', '==', uid));
-    const snap = await getDocs(q);
+    const q = query(
+      collection(db, path),
+      where('userId', '==', uid),
+      limit(QUERY_LIMITS.transactions)
+    );
+    const snap = await withFirestoreRetry(() => getDocs(q), { maxRetries: 1 });
     const items: Transaction[] = snap.docs.map((d) => {
       const data = d.data();
       return {
@@ -405,16 +471,25 @@ async function fetchUserTransactionsRaw(uid: string): Promise<Transaction[]> {
     items.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
     return items;
   } catch (error) {
+    reportFirestoreErrorState(error);
     console.warn('Error fetching transactions from Firestore:', error);
-    return [];
+    return live?.transactions || [];
   }
 }
 
 async function fetchUserCategoriesRaw(uid: string): Promise<Category[]> {
+  const live = getLiveSnapshotCache(uid);
+  if (live && live.loadedCollections.categories) {
+    return live.categories;
+  }
   const path = 'categories';
   try {
-    const q = query(collection(db, path), where('userId', '==', uid));
-    const snap = await getDocs(q);
+    const q = query(
+      collection(db, path),
+      where('userId', '==', uid),
+      limit(QUERY_LIMITS.categories)
+    );
+    const snap = await withFirestoreRetry(() => getDocs(q), { maxRetries: 1 });
     const custom: Category[] = snap.docs.map((d) => {
       const data = d.data();
       return {
@@ -431,16 +506,25 @@ async function fetchUserCategoriesRaw(uid: string): Promise<Category[]> {
     });
     return [...DEFAULT_SYSTEM_CATEGORIES, ...custom];
   } catch (error) {
+    reportFirestoreErrorState(error);
     console.warn('Error fetching custom categories from Firestore:', error);
-    return [...DEFAULT_SYSTEM_CATEGORIES];
+    return live?.categories || [...DEFAULT_SYSTEM_CATEGORIES];
   }
 }
 
 async function fetchUserBudgetsRaw(uid: string): Promise<Budget[]> {
+  const live = getLiveSnapshotCache(uid);
+  if (live && live.loadedCollections.budgets) {
+    return live.budgets;
+  }
   const path = 'budgets';
   try {
-    const q = query(collection(db, path), where('userId', '==', uid));
-    const snap = await getDocs(q);
+    const q = query(
+      collection(db, path),
+      where('userId', '==', uid),
+      limit(QUERY_LIMITS.budgets)
+    );
+    const snap = await withFirestoreRetry(() => getDocs(q), { maxRetries: 1 });
     return snap.docs.map((d) => {
       const data = d.data();
       return {
@@ -456,8 +540,9 @@ async function fetchUserBudgetsRaw(uid: string): Promise<Budget[]> {
       };
     });
   } catch (error) {
+    reportFirestoreErrorState(error);
     console.warn('Error fetching budgets from Firestore:', error);
-    return [];
+    return live?.budgets || [];
   }
 }
 
@@ -715,6 +800,7 @@ export const api = {
   },
 
   async logout(): Promise<void> {
+    stopFirestoreSync();
     clearLegacyLocalStorage();
     clearProfileCache();
     clientStore.setCurrentUserId(null);
@@ -750,7 +836,7 @@ export const api = {
 
     let snap;
     try {
-      snap = await getDoc(userRef);
+      snap = await withFirestoreRetry(() => getDoc(userRef), { maxRetries: 1 });
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, userPath);
     }
@@ -786,7 +872,7 @@ export const api = {
     }
 
     try {
-      await updateDoc(userRef, payload);
+      await withFirestoreRetry(() => updateDoc(userRef, payload), { maxRetries: 1 });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, userPath);
     }
@@ -855,6 +941,7 @@ export const api = {
       return clientStore.deleteAccount();
     }
 
+    stopFirestoreSync();
     const fbUser = ctx.fbUser;
     const uid = sanitizeId(fbUser.uid);
     const collectionsToClean = [
@@ -1306,10 +1393,18 @@ export const api = {
     if (ctx.mode === 'local') {
       return { goals: clientStore.getGoals() };
     }
+    const live = getLiveSnapshotCache(ctx.fbUser.uid);
+    if (live && live.loadedCollections.goals) {
+      return { goals: live.goals };
+    }
     const path = 'savingsGoals';
     try {
-      const q = query(collection(db, path), where('userId', '==', ctx.fbUser.uid));
-      const snap = await getDocs(q);
+      const q = query(
+        collection(db, path),
+        where('userId', '==', ctx.fbUser.uid),
+        limit(QUERY_LIMITS.savingsGoals)
+      );
+      const snap = await withFirestoreRetry(() => getDocs(q), { maxRetries: 1 });
       const goals: SavingsGoal[] = snap.docs.map((d) => {
         const data = d.data();
         return {
@@ -1328,8 +1423,9 @@ export const api = {
       });
       return { goals };
     } catch (error) {
+      reportFirestoreErrorState(error);
       console.warn('Error fetching savings goals from Firestore:', error);
-      return { goals: [] };
+      return { goals: live?.goals || [] };
     }
   },
 
@@ -1453,10 +1549,18 @@ export const api = {
     if (ctx.mode === 'local') {
       return { recurring: clientStore.getRecurring() };
     }
+    const live = getLiveSnapshotCache(ctx.fbUser.uid);
+    if (live && live.loadedCollections.recurring) {
+      return { recurring: live.recurring };
+    }
     const path = 'recurringPayments';
     try {
-      const q = query(collection(db, path), where('userId', '==', ctx.fbUser.uid));
-      const snap = await getDocs(q);
+      const q = query(
+        collection(db, path),
+        where('userId', '==', ctx.fbUser.uid),
+        limit(QUERY_LIMITS.recurringPayments)
+      );
+      const snap = await withFirestoreRetry(() => getDocs(q), { maxRetries: 1 });
       const recurring: RecurringPayment[] = snap.docs.map((d) => {
         const data = d.data();
         return {
@@ -1478,8 +1582,9 @@ export const api = {
       });
       return { recurring };
     } catch (error) {
+      reportFirestoreErrorState(error);
       console.warn('Error fetching recurring payments from Firestore:', error);
-      return { recurring: [] };
+      return { recurring: live?.recurring || [] };
     }
   },
 
@@ -1599,10 +1704,18 @@ export const api = {
     if (ctx.mode === 'local') {
       return { splits: clientStore.getSplits() };
     }
+    const live = getLiveSnapshotCache(ctx.fbUser.uid);
+    if (live && live.loadedCollections.splits) {
+      return { splits: live.splits };
+    }
     const path = 'splitExpenses';
     try {
-      const q = query(collection(db, path), where('userId', '==', ctx.fbUser.uid));
-      const snap = await getDocs(q);
+      const q = query(
+        collection(db, path),
+        where('userId', '==', ctx.fbUser.uid),
+        limit(QUERY_LIMITS.splitExpenses)
+      );
+      const snap = await withFirestoreRetry(() => getDocs(q), { maxRetries: 1 });
       const splits: SplitExpense[] = snap.docs.map((d) => {
         const data = d.data();
         return {
@@ -1621,8 +1734,9 @@ export const api = {
       });
       return { splits };
     } catch (error) {
+      reportFirestoreErrorState(error);
       console.warn('Error fetching split expenses from Firestore:', error);
-      return { splits: [] };
+      return { splits: live?.splits || [] };
     }
   },
 
@@ -1752,10 +1866,18 @@ export const api = {
     if (ctx.mode === 'local') {
       return { debts: clientStore.getDebts() };
     }
+    const live = getLiveSnapshotCache(ctx.fbUser.uid);
+    if (live && live.loadedCollections.debts) {
+      return { debts: live.debts };
+    }
     const path = 'debts';
     try {
-      const q = query(collection(db, path), where('userId', '==', ctx.fbUser.uid));
-      const snap = await getDocs(q);
+      const q = query(
+        collection(db, path),
+        where('userId', '==', ctx.fbUser.uid),
+        limit(QUERY_LIMITS.debts)
+      );
+      const snap = await withFirestoreRetry(() => getDocs(q), { maxRetries: 1 });
       const debts: DebtRecord[] = snap.docs.map((d) => {
         const data = d.data();
         return {
@@ -1773,8 +1895,9 @@ export const api = {
       });
       return { debts };
     } catch (error) {
+      reportFirestoreErrorState(error);
       console.warn('Error fetching debts from Firestore:', error);
-      return { debts: [] };
+      return { debts: live?.debts || [] };
     }
   },
 
@@ -1951,14 +2074,18 @@ export const api = {
 
     let usersSnap;
     try {
-      usersSnap = await getDocs(collection(db, 'users'));
+      usersSnap = await withFirestoreRetry(() =>
+        getDocs(query(collection(db, 'users'), limit(QUERY_LIMITS.adminUsers)))
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, 'users');
     }
 
     let adminsSnap;
     try {
-      adminsSnap = await getDocs(collection(db, 'admins'));
+      adminsSnap = await withFirestoreRetry(() =>
+        getDocs(query(collection(db, 'admins'), limit(QUERY_LIMITS.adminRecords)))
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, 'admins');
     }
