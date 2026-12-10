@@ -51,6 +51,10 @@ export const ConnectionBanner: React.FC<ConnectionBannerProps> = ({
   }
 
   const handleRetry = async () => {
+    if (status.requiresReload && typeof window !== 'undefined') {
+      window.location.reload();
+      return;
+    }
     if (manualRetrying) return;
     setManualRetrying(true);
     try {
@@ -178,7 +182,7 @@ export const ConnectionBanner: React.FC<ConnectionBannerProps> = ({
     );
   }
 
-  // State 5: Sync failed (real backend failure or expired session)
+  // State 5: Sync failed (real backend failure, expired session, or SDK internal assertion)
   const errorDetail =
     status.message ||
     syncError ||
@@ -213,7 +217,9 @@ export const ConnectionBanner: React.FC<ConnectionBannerProps> = ({
           className="h-7 px-2.5 btn-secondary rounded-md text-[12px] font-normal flex items-center gap-1.5 disabled:opacity-50"
         >
           <RefreshCw className={`w-3 h-3 ${manualRetrying ? 'animate-spin' : ''}`} strokeWidth={1.75} />
-          <span>{manualRetrying ? 'Retrying...' : 'Retry'}</span>
+          <span>
+            {status.requiresReload ? 'Reload & Sync' : manualRetrying ? 'Retrying...' : 'Retry'}
+          </span>
         </button>
       </div>
     </div>

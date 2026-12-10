@@ -307,19 +307,31 @@ export async function ensureUserProfileInFirestore(
     const uid = sanitizeId(fbUser.uid);
     const userRef = doc(db, 'users', uid);
 
-    // 1. Check IndexedDB persistent cache first for instant zero-latency hydration
+    // 1. Check live onSnapshot cache or IndexedDB persistent cache first for returning users.
+    // Returning early when the document already exists locally avoids firing a competing
+    // cold-start getDoc(users/{uid}) on the exact same path as the live onSnapshot(users/{uid}) listener
+    // (which receives any server updates automatically without WatchStream target contention).
     if (!defaults) {
+      const liveProfile = getLiveSnapshotCache(uid)?.profile;
+      if (liveProfile && liveProfile.id === uid) {
+        const { isAdmin, isOwner } = await checkAdminStatus(fbUser);
+        const hydrated = mapDocToUser(uid, liveProfile, isAdmin, isOwner);
+        cachedUserProfiles.set(fbUser.uid, hydrated);
+        saveCachedUserProfile(hydrated);
+        return hydrated;
+      }
+
       try {
         const cachedSnap = await getDocFromCache(userRef);
         if (cachedSnap.exists()) {
-          const email = (fbUser.email || '').toLowerCase();
-          const isOwner = Boolean(fbUser.emailVerified && BOOTSTRAPPED_ADMIN_EMAILS.has(email));
-          const cachedUser = mapDocToUser(uid, cachedSnap.data(), isOwner, isOwner);
+          const { isAdmin, isOwner } = await checkAdminStatus(fbUser);
+          const cachedUser = mapDocToUser(uid, cachedSnap.data(), isAdmin, isOwner);
           cachedUserProfiles.set(fbUser.uid, cachedUser);
           saveCachedUserProfile(cachedUser);
+          return cachedUser;
         }
       } catch {
-        // Cache miss — continue to server fetch
+        // Cache miss (new device or first sign-in) — continue to server check
       }
     }
 

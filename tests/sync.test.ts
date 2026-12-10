@@ -1,10 +1,12 @@
 /**
- * Automated Cloud Synchronization, Retry, Backoff & Idempotency Tests
+ * Automated Cloud Synchronization, Internal Assertion (ca9/b815), Retry, Backoff & Idempotency Tests
  * Runs via `npm test` (`tsx --test`).
  */
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   resolveFirestoreDatabaseId,
   computeBackoffDelayMs,
@@ -17,8 +19,15 @@ import {
   reportFirestoreSnapshotState,
   reportFirestoreErrorState,
   withFirestoreRetry,
+  isFirestoreInternalAssertionError,
+  isFirestoreClientFaulted,
+  resetClientFaultTrackingForTests,
 } from '../src/firebase.ts';
-import { stopFirestoreSync, getLiveSnapshotCache } from '../src/firestoreSync.ts';
+import {
+  stopFirestoreSync,
+  getLiveSnapshotCache,
+  getActiveListenerCountForTests,
+} from '../src/firestoreSync.ts';
 
 describe('7. Cloud Firestore Database Resolution & Configuration', () => {
   test('resolves named database for quaint-rite-rn50x when env var is omitted or empty', () => {
@@ -63,7 +72,9 @@ describe('8. Exponential Backoff & Error Diagnosis', () => {
     assert.strictEqual(computeBackoffDelayMs(-2, 2000, 30000), 2000);
   });
 
-  test('diagnoses missing database, auth expiration, permission denied, and transient outages distinctly', () => {
+  test('diagnoses missing database, auth expiration, permission denied, transient outages, and ca9/b815 assertions distinctly', () => {
+    resetClientFaultTrackingForTests();
+
     const missingDb = diagnoseFirestoreError(
       new Error('The database (default) does not exist for project quaint-rite-rn50x')
     );
@@ -86,10 +97,26 @@ describe('8. Exponential Backoff & Error Diagnosis', () => {
     assert.strictEqual(transient.state, 'retrying');
     assert.strictEqual(transient.retryable, true);
     assert.strictEqual(transient.requiresReauth, false);
+
+    const ca9 = diagnoseFirestoreError(
+      new Error('FIRESTORE (13.5.0) INTERNAL ASSERTION FAILED: Unexpected state (ID: ca9)')
+    );
+    assert.strictEqual(ca9.state, 'sync_failed');
+    assert.strictEqual(ca9.code, 'internal-assertion');
+    assert.strictEqual(ca9.isInternalAssertion, true);
+    assert.strictEqual(ca9.retryable, false);
+
+    const b815 = diagnoseFirestoreError(
+      new Error('FIRESTORE (13.5.0) INTERNAL ASSERTION FAILED: Unexpected state (ID: b815)')
+    );
+    assert.strictEqual(b815.state, 'sync_failed');
+    assert.strictEqual(b815.code, 'internal-assertion');
+    assert.strictEqual(b815.isInternalAssertion, true);
+    assert.strictEqual(b815.retryable, false);
   });
 });
 
-describe('9. Idempotent Writes & 5-State Cloud Sync Lifecycle', () => {
+describe('9. Idempotent Writes, 5-State Cloud Sync Lifecycle & Account Isolation', () => {
   test('generates deterministic document IDs when clientRequestId is provided to prevent duplicate retries', () => {
     const id1 = buildDeterministicDocId('tx', 'req-2026-abc-123');
     const id2 = buildDeterministicDocId('tx', 'req-2026-abc-123');
@@ -102,6 +129,7 @@ describe('9. Idempotent Writes & 5-State Cloud Sync Lifecycle', () => {
   });
 
   test('tracks 5-state transitions accurately without falsely claiming Synced from cache', () => {
+    resetClientFaultTrackingForTests();
     resetConnectionStatus();
     const initial = getConnectionStatus();
     assert.strictEqual(initial.state, 'syncing');
@@ -140,14 +168,18 @@ describe('9. Idempotent Writes & 5-State Cloud Sync Lifecycle', () => {
     assert.strictEqual(getConnectionStatus().state, 'sync_failed');
     assert.strictEqual(getConnectionStatus().requiresReauth, true);
 
-    // Logout cleanup resets sync state & live cache completely
+    // Logout cleanup resets sync state, detaches listeners, and wipes live cache completely
     stopFirestoreSync();
+    assert.strictEqual(getActiveListenerCountForTests(), 0);
     assert.strictEqual(getConnectionStatus().state, 'syncing');
     assert.strictEqual(getConnectionStatus().lastSyncedAt, null);
     assert.strictEqual(getLiveSnapshotCache('any-user-id'), null);
   });
 
-  test('withFirestoreRetry retries transient failures and stops immediately on permanent errors', async () => {
+  test('withFirestoreRetry retries transient failures, halts permanent errors, and circuit-breaks ca9/b815 assertions', async () => {
+    resetClientFaultTrackingForTests();
+    resetConnectionStatus();
+
     let transientAttempts = 0;
     const result = await withFirestoreRetry(
       async () => {
@@ -175,5 +207,91 @@ describe('9. Idempotent Writes & 5-State Cloud Sync Lifecycle', () => {
       /does not exist/
     );
     assert.strictEqual(permanentAttempts, 1, 'Permanent not-found errors must not spin useless retries');
+
+    // Fatal SDK internal assertion (ca9 -> b815): must fail fast, latch faulted flag, and block cascade retries
+    assert.strictEqual(
+      isFirestoreInternalAssertionError(
+        new Error('FIRESTORE (13.5.0) INTERNAL ASSERTION FAILED: Unexpected state (ID: ca9)')
+      ),
+      true
+    );
+    assert.strictEqual(
+      isFirestoreInternalAssertionError(
+        new Error('FIRESTORE (13.5.0) INTERNAL ASSERTION FAILED: Unexpected state (ID: b815)')
+      ),
+      true
+    );
+
+    let assertionAttempts = 0;
+    await assert.rejects(
+      () =>
+        withFirestoreRetry(
+          async () => {
+            assertionAttempts++;
+            throw new Error('FIRESTORE (13.5.0) INTERNAL ASSERTION FAILED: Unexpected state (ID: ca9)');
+          },
+          { maxRetries: 3, baseDelayMs: 10 }
+        ),
+      /ID: ca9/
+    );
+    assert.strictEqual(assertionAttempts, 1, 'Internal assertion must NEVER retry against broken AsyncQueue');
+    assert.strictEqual(isFirestoreClientFaulted(), true, 'Client fault latch must engage immediately');
+    assert.strictEqual(getConnectionStatus().state, 'sync_failed');
+    assert.strictEqual(getConnectionStatus().lastErrorCode, 'internal-assertion');
+
+    // Follow-up calls while faulted must short-circuit BEFORE touching the broken Firestore AsyncQueue
+    let followUpExecutions = 0;
+    await assert.rejects(
+      () =>
+        withFirestoreRetry(async () => {
+          followUpExecutions++;
+          return 'should-not-run';
+        }),
+      /recovery/i
+    );
+    assert.strictEqual(followUpExecutions, 0, 'Faulted client must short-circuit before triggering b815 cascade');
+
+    resetClientFaultTrackingForTests();
+    resetConnectionStatus();
+  });
+});
+
+describe('10. Firestore ca9/b815 Architectural Regression Guards', () => {
+  test('firebase.ts enforces singleton app init, preserves IndexedDB data, and avoids redundant enableNetwork calls', () => {
+    const firebaseSrc = fs.readFileSync(path.resolve('src/firebase.ts'), 'utf8');
+    const firebaseCodeOnly = firebaseSrc
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/.*$/gm, '');
+    assert.ok(
+      firebaseCodeOnly.includes('getApps().length > 0 ? getApp() : initializeApp(firebaseConfig)'),
+      'Must guard initializeApp with getApps() singleton check'
+    );
+    assert.strictEqual(
+      firebaseCodeOnly.includes('clearIndexedDbPersistence'),
+      false,
+      'Must NEVER clear IndexedDB persistence or wipe local user data'
+    );
+    assert.strictEqual(
+      /\benableNetwork\s*\(/.test(firebaseCodeOnly),
+      false,
+      'Must not call redundant enableNetwork() during active WatchStream / online transitions'
+    );
+  });
+
+  test('firestoreSync.ts avoids composite-index WatchStream rejections and preserves healthy listeners on retry', () => {
+    const syncSrc = fs.readFileSync(path.resolve('src/firestoreSync.ts'), 'utf8');
+    assert.strictEqual(
+      /\borderBy\s*\(/.test(syncSrc),
+      false,
+      'Per-user live listeners must use single-field userId queries with in-memory sort to prevent composite-index watch-target rejection storms'
+    );
+    assert.ok(
+      syncSrc.includes('activeListeners = new Map'),
+      'Must track listeners individually by collection key so healthy listeners are never torn down on retry'
+    );
+    assert.ok(
+      syncSrc.includes('if (data.userId !== uid) continue;'),
+      'Must preserve strict client-side UID account isolation on every collection mapper'
+    );
   });
 });
