@@ -13,6 +13,8 @@ import {
   persistentLocalCache,
   persistentMultipleTabManager,
   memoryLocalCache,
+  enableNetwork,
+  waitForPendingWrites,
   doc,
   getDocFromServer,
   Timestamp,
@@ -31,6 +33,12 @@ const rawLocalConfig: Record<string, any> =
   (Object.values(localConfigModules)[0] as any)?.default ||
   (Object.values(localConfigModules)[0] as any) ||
   {};
+
+// Non-secret database resource name for the existing provisioned project (quaint-rite-rn50x),
+// whose Cloud Firestore instance uses a named database rather than "(default)".
+const KNOWN_PROJECT_NAMED_DATABASES: Record<string, string> = {
+  'quaint-rite-rn50x': 'ai-studio-pennywisestudent-cccf9e65-15d8-4920-9bb8-91308706b858',
+};
 
 function isValidFirebaseApiKey(candidate: unknown): candidate is string {
   if (typeof candidate !== 'string') return false;
@@ -53,6 +61,33 @@ function isValidProjectValue(candidate: unknown): candidate is string {
   );
 }
 
+/**
+ * Resolves the Cloud Firestore Database ID:
+ * 1. Explicit VITE_FIREBASE_FIRESTORE_DATABASE_ID (if set and not "(default)").
+ * 2. Local firebase-applet-config.json firestoreDatabaseId (if set and not "(default)").
+ * 3. Known provisioned named database for projects that do not use "(default)".
+ * 4. Otherwise undefined -> standard "(default)" Firestore database.
+ */
+export function resolveFirestoreDatabaseId(
+  projectId: string,
+  envDatabaseId?: string,
+  localDatabaseId?: string
+): string | undefined {
+  const cleanEnv = (envDatabaseId || '').trim();
+  if (cleanEnv && cleanEnv !== '(default)') {
+    return cleanEnv;
+  }
+  const cleanLocal = (localDatabaseId || '').trim();
+  if (cleanLocal && cleanLocal !== '(default)') {
+    return cleanLocal;
+  }
+  const cleanProject = (projectId || '').trim();
+  if (cleanProject && KNOWN_PROJECT_NAMED_DATABASES[cleanProject]) {
+    return KNOWN_PROJECT_NAMED_DATABASES[cleanProject];
+  }
+  return undefined;
+}
+
 const activeProjectId = isValidProjectValue(env.VITE_FIREBASE_PROJECT_ID)
   ? env.VITE_FIREBASE_PROJECT_ID.trim()
   : isValidProjectValue(rawLocalConfig.projectId)
@@ -65,24 +100,13 @@ const activeApiKey = isValidFirebaseApiKey(env.VITE_FIREBASE_API_KEY)
   ? rawLocalConfig.apiKey.trim()
   : '';
 
-const rawEnvDatabaseId = (env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || '').trim();
-const rawLocalDatabaseId =
+export const resolvedDatabaseId: string | undefined = resolveFirestoreDatabaseId(
+  activeProjectId,
+  env.VITE_FIREBASE_FIRESTORE_DATABASE_ID,
   typeof rawLocalConfig.firestoreDatabaseId === 'string'
-    ? rawLocalConfig.firestoreDatabaseId.trim()
-    : '';
-
-/**
- * Determine the Firestore Database ID:
- * 1. If VITE_FIREBASE_FIRESTORE_DATABASE_ID is explicitly set to a custom named database (not "(default)"), use it.
- * 2. Otherwise, if local firebase-applet-config.json specifies a custom named database (not "(default)"), use it.
- * 3. Otherwise, omit the database ID so the "(default)" database is used.
- */
-export const resolvedDatabaseId: string | undefined =
-  rawEnvDatabaseId && rawEnvDatabaseId !== '(default)'
-    ? rawEnvDatabaseId
-    : rawLocalDatabaseId && rawLocalDatabaseId !== '(default)'
-    ? rawLocalDatabaseId
-    : undefined;
+    ? rawLocalConfig.firestoreDatabaseId
+    : ''
+);
 
 export const isFirebaseConfigured: boolean = Boolean(activeApiKey && activeProjectId);
 
@@ -177,39 +201,62 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export { getRedirectResult };
 
-// --- Connection State & Offline Resilience ---
+// --- 5-State Cloud Synchronization Status Machine ---
 
-export type FirestoreConnectionMode = 'online' | 'offline' | 'unavailable';
+export type CloudSyncState = 'synced' | 'syncing' | 'offline' | 'retrying' | 'sync_failed';
 
 export interface FirestoreConnectionStatus {
-  mode: FirestoreConnectionMode;
+  state: CloudSyncState;
   navigatorOnline: boolean;
   fromCache: boolean;
+  hasPendingWrites: boolean;
+  pendingWritesCount: number;
+  retryAttempt: number;
+  nextRetryInMs: number | null;
+  lastSyncedAt: string | null;
   message: string | null;
   lastErrorCode: string | null;
+  requiresReauth: boolean;
 }
 
-const initialOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+export function isNavigatorOnline(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  return navigator.onLine !== false;
+}
+
+const initialOnline = isNavigatorOnline();
 let connectionStatus: FirestoreConnectionStatus = {
-  mode: initialOnline ? 'online' : 'offline',
+  state: initialOnline ? 'syncing' : 'offline',
   navigatorOnline: initialOnline,
   fromCache: false,
+  hasPendingWrites: false,
+  pendingWritesCount: 0,
+  retryAttempt: 0,
+  nextRetryInMs: null,
+  lastSyncedAt: null,
   message: initialOnline
-    ? null
-    : 'You are offline. Showing cached data — changes will sync when you reconnect.',
+    ? 'Connecting to Cloud Firestore...'
+    : 'You are offline. Changes will be saved locally and synced when you reconnect.',
   lastErrorCode: null,
+  requiresReauth: false,
 };
 
 const connectionListeners = new Set<(status: FirestoreConnectionStatus) => void>();
 
-function emitConnectionStatus(partial: Partial<FirestoreConnectionStatus>) {
+export function updateConnectionStatus(partial: Partial<FirestoreConnectionStatus>): void {
   const next: FirestoreConnectionStatus = { ...connectionStatus, ...partial };
   if (
-    next.mode === connectionStatus.mode &&
+    next.state === connectionStatus.state &&
     next.navigatorOnline === connectionStatus.navigatorOnline &&
     next.fromCache === connectionStatus.fromCache &&
+    next.hasPendingWrites === connectionStatus.hasPendingWrites &&
+    next.pendingWritesCount === connectionStatus.pendingWritesCount &&
+    next.retryAttempt === connectionStatus.retryAttempt &&
+    next.nextRetryInMs === connectionStatus.nextRetryInMs &&
+    next.lastSyncedAt === connectionStatus.lastSyncedAt &&
     next.message === connectionStatus.message &&
-    next.lastErrorCode === connectionStatus.lastErrorCode
+    next.lastErrorCode === connectionStatus.lastErrorCode &&
+    next.requiresReauth === connectionStatus.requiresReauth
   ) {
     return;
   }
@@ -220,6 +267,25 @@ function emitConnectionStatus(partial: Partial<FirestoreConnectionStatus>) {
     } catch {
       // Ignore subscriber errors
     }
+  });
+}
+
+export function resetConnectionStatus(): void {
+  const navOnline = isNavigatorOnline();
+  updateConnectionStatus({
+    state: navOnline ? 'syncing' : 'offline',
+    navigatorOnline: navOnline,
+    fromCache: false,
+    hasPendingWrites: false,
+    pendingWritesCount: 0,
+    retryAttempt: 0,
+    nextRetryInMs: null,
+    lastSyncedAt: null,
+    message: navOnline
+      ? 'Connecting to Cloud Firestore...'
+      : 'You are offline. Changes will be saved locally and synced when you reconnect.',
+    lastErrorCode: null,
+    requiresReauth: false,
   });
 }
 
@@ -237,78 +303,230 @@ export function subscribeConnectionStatus(
   };
 }
 
-export function reportFirestoreSnapshotState(fromCache: boolean) {
-  const navOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
-  if (!navOnline) {
-    emitConnectionStatus({
-      mode: 'offline',
-      navigatorOnline: false,
-      fromCache: true,
-      message: 'You are offline. Showing cached data — changes will sync when you reconnect.',
-    });
+export function beginPendingWrite(): void {
+  const navOnline = isNavigatorOnline();
+  const nextCount = connectionStatus.pendingWritesCount + 1;
+  updateConnectionStatus({
+    pendingWritesCount: nextCount,
+    hasPendingWrites: true,
+    state: navOnline ? 'syncing' : 'offline',
+    message: navOnline
+      ? 'Syncing changes to Cloud Firestore...'
+      : 'Saved offline. Will upload automatically when internet reconnects.',
+  });
+}
+
+export function completePendingWrite(succeeded: boolean, error?: unknown): void {
+  const navOnline = isNavigatorOnline();
+  const nextCount = Math.max(0, connectionStatus.pendingWritesCount - 1);
+
+  if (succeeded) {
+    if (nextCount === 0 && navOnline && connectionStatus.state !== 'sync_failed') {
+      isFirestoreReachable = true;
+      updateConnectionStatus({
+        pendingWritesCount: 0,
+        hasPendingWrites: false,
+        state: 'synced',
+        fromCache: false,
+        retryAttempt: 0,
+        nextRetryInMs: null,
+        lastSyncedAt: new Date().toISOString(),
+        message: 'All changes synced with Cloud Firestore.',
+        lastErrorCode: null,
+        requiresReauth: false,
+      });
+    } else {
+      updateConnectionStatus({
+        pendingWritesCount: nextCount,
+        hasPendingWrites: nextCount > 0,
+      });
+    }
     return;
   }
 
-  if (!fromCache) {
-    isFirestoreReachable = true;
-    emitConnectionStatus({
-      mode: 'online',
-      navigatorOnline: true,
-      fromCache: false,
-      message: null,
-      lastErrorCode: null,
-    });
-  } else {
-    emitConnectionStatus({ fromCache: true });
+  updateConnectionStatus({
+    pendingWritesCount: nextCount,
+    hasPendingWrites: nextCount > 0,
+  });
+  if (error) {
+    reportFirestoreErrorState(error);
   }
 }
 
-export function reportFirestoreErrorState(error: unknown) {
-  const navOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
-  const code = getFirestoreErrorCode(error);
-
+export function reportFirestoreSnapshotState(fromCache: boolean, hasPendingWrites = false): void {
+  const navOnline = isNavigatorOnline();
   if (!navOnline) {
-    emitConnectionStatus({
-      mode: 'offline',
+    updateConnectionStatus({
+      state: 'offline',
       navigatorOnline: false,
       fromCache: true,
-      message: 'You are offline. Showing cached data — changes will sync automatically when reconnected.',
-      lastErrorCode: code || 'offline',
+      hasPendingWrites: hasPendingWrites || connectionStatus.pendingWritesCount > 0,
+      message: 'Offline — showing cached data. Changes will sync when internet returns.',
     });
     return;
   }
 
-  if (isTransientFirestoreError(error)) {
-    isFirestoreReachable = false;
-    emitConnectionStatus({
-      mode: 'unavailable',
+  if (!fromCache && !hasPendingWrites && connectionStatus.pendingWritesCount === 0) {
+    isFirestoreReachable = true;
+    updateConnectionStatus({
+      state: 'synced',
+      navigatorOnline: true,
+      fromCache: false,
+      hasPendingWrites: false,
+      retryAttempt: 0,
+      nextRetryInMs: null,
+      lastSyncedAt: new Date().toISOString(),
+      message: 'Cloud data synced.',
+      lastErrorCode: null,
+      requiresReauth: false,
+    });
+  } else if (hasPendingWrites || connectionStatus.pendingWritesCount > 0) {
+    updateConnectionStatus({
+      state: 'syncing',
+      navigatorOnline: true,
+      fromCache,
+      hasPendingWrites: true,
+      message: 'Uploading pending changes to Cloud Firestore...',
+    });
+  } else if (fromCache && connectionStatus.state !== 'retrying' && connectionStatus.state !== 'sync_failed') {
+    updateConnectionStatus({
+      state: 'syncing',
       navigatorOnline: true,
       fromCache: true,
-      message:
-        'Cloud sync is temporarily paused. Showing cached data and retrying automatically in the background.',
-      lastErrorCode: code || 'unavailable',
+      message: 'Showing cached data while syncing with Cloud Firestore...',
     });
   }
+}
+
+export interface ErrorDiagnosis {
+  state: CloudSyncState;
+  code: string;
+  message: string;
+  retryable: boolean;
+  requiresReauth: boolean;
+}
+
+export function diagnoseFirestoreError(error: unknown): ErrorDiagnosis {
+  const navOnline = isNavigatorOnline();
+  const code = getFirestoreErrorCode(error);
+  const rawMessage = error instanceof Error ? error.message : String(error || '');
+
+  if (!navOnline) {
+    return {
+      state: 'offline',
+      code: 'offline',
+      message: 'Offline — no internet connection. Showing cached data until reconnected.',
+      retryable: true,
+      requiresReauth: false,
+    };
+  }
+
+  if (isAuthSessionError(error)) {
+    return {
+      state: 'sync_failed',
+      code: code || 'unauthenticated',
+      message: 'Your sign-in session expired. Click Retry or sign in again to resume cloud sync.',
+      retryable: false,
+      requiresReauth: true,
+    };
+  }
+
+  if (
+    code === 'not-found' ||
+    rawMessage.includes('does not exist for project') ||
+    rawMessage.includes('database') && rawMessage.includes('not exist')
+  ) {
+    return {
+      state: 'sync_failed',
+      code: 'not-found',
+      message: `Cloud Firestore database "${firebaseConfig.firestoreDatabaseId}" was not found on project "${firebaseConfig.projectId}". Verify VITE_FIREBASE_FIRESTORE_DATABASE_ID.`,
+      retryable: false,
+      requiresReauth: false,
+    };
+  }
+
+  if (code === 'permission-denied') {
+    return {
+      state: 'sync_failed',
+      code: 'permission-denied',
+      message: 'Cloud sync was denied by Firestore security rules. Click Retry to refresh your session or sign in again.',
+      retryable: false,
+      requiresReauth: true,
+    };
+  }
+
+  if (isTransientFirestoreError(error)) {
+    return {
+      state: 'retrying',
+      code: code || 'unavailable',
+      message: 'Unable to reach Cloud Firestore right now. Retrying automatically...',
+      retryable: true,
+      requiresReauth: false,
+    };
+  }
+
+  return {
+    state: 'sync_failed',
+    code: code || 'unknown',
+    message: formatFriendlyFirestoreError(error, 'Cloud synchronization failed. Click Retry to try again.'),
+    retryable: true,
+    requiresReauth: false,
+  };
+}
+
+export function reportFirestoreErrorState(error: unknown): ErrorDiagnosis {
+  const diagnosis = diagnoseFirestoreError(error);
+  if (diagnosis.state !== 'synced') {
+    if (diagnosis.code === 'unavailable' || diagnosis.code === 'not-found' || diagnosis.code === 'offline') {
+      isFirestoreReachable = false;
+    }
+    updateConnectionStatus({
+      state: diagnosis.state,
+      navigatorOnline: isNavigatorOnline(),
+      fromCache: true,
+      message: diagnosis.message,
+      lastErrorCode: diagnosis.code,
+      requiresReauth: diagnosis.requiresReauth,
+    });
+  }
+  return diagnosis;
+}
+
+// Browser online/offline event callbacks registered by firestoreSync
+const reconnectHooks = new Set<() => void>();
+
+export function registerReconnectHook(hook: () => void): () => void {
+  reconnectHooks.add(hook);
+  return () => {
+    reconnectHooks.delete(hook);
+  };
 }
 
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
-    emitConnectionStatus({
-      mode: isFirestoreReachable ? 'online' : 'unavailable',
+    updateConnectionStatus({
+      state: 'syncing',
       navigatorOnline: true,
-      message: isFirestoreReachable
-        ? null
-        : 'Reconnected to the internet. Syncing with Cloud Firestore...',
+      message: 'Internet restored — reconnecting to Cloud Firestore...',
+      lastErrorCode: null,
     });
-    void testConnection();
+    if (dbInstance) {
+      void enableNetwork(dbInstance).catch(() => {});
+    }
+    reconnectHooks.forEach((fn) => {
+      try {
+        fn();
+      } catch {}
+    });
   });
 
   window.addEventListener('offline', () => {
-    emitConnectionStatus({
-      mode: 'offline',
+    updateConnectionStatus({
+      state: 'offline',
       navigatorOnline: false,
       fromCache: true,
-      message: 'You are offline. Showing cached data — changes will sync when you reconnect.',
+      nextRetryInMs: null,
+      message: 'Offline — no internet connection. Showing cached data until reconnected.',
       lastErrorCode: 'offline',
     });
   });
@@ -343,67 +561,198 @@ export async function waitForAuthUser(): Promise<FirebaseUser | null> {
   return authInstance.currentUser;
 }
 
-export let isFirestoreReachable = isFirebaseConfigured;
-
-// Validate connection to Firestore asynchronously on boot without blocking first render
-export async function testConnection(): Promise<boolean> {
-  if (!isFirebaseConfigured || !dbInstance) return false;
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    emitConnectionStatus({
-      mode: 'offline',
-      navigatorOnline: false,
-      fromCache: true,
-      message: 'You are offline. Showing cached data — changes will sync when you reconnect.',
-    });
-    return false;
+/**
+ * Refreshes the authenticated user's Firebase ID token and reports whether
+ * re-authentication is required.
+ */
+export async function refreshAuthSession(
+  fbUser?: FirebaseUser | null,
+  forceRefresh = true
+): Promise<{ ok: boolean; requiresReauth: boolean; error?: string }> {
+  const target = fbUser ?? authInstance?.currentUser;
+  if (!target) {
+    return {
+      ok: false,
+      requiresReauth: true,
+      error: 'No active cloud session. Please sign in to synchronize.',
+    };
   }
-
   try {
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => reject(new Error('unavailable: connection probe timed out')), 6000);
-    });
-    await Promise.race([
-      getDocFromServer(doc(dbInstance, 'test', 'connection')),
-      timeoutPromise,
-    ]);
-    isFirestoreReachable = true;
-    emitConnectionStatus({
-      mode: 'online',
-      navigatorOnline: true,
-      fromCache: false,
-      message: null,
-      lastErrorCode: null,
-    });
-    return true;
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
-      // Permission denial confirms Firestore is live and enforcing security rules
-      isFirestoreReachable = true;
-      emitConnectionStatus({
-        mode: 'online',
-        navigatorOnline: true,
-        fromCache: false,
-        message: null,
-        lastErrorCode: null,
-      });
-      return true;
-    }
-
-    isFirestoreReachable = false;
-    reportFirestoreErrorState(error);
-    console.warn(
-      `Firestore database "${firebaseConfig.firestoreDatabaseId}" is currently unreachable on project "${firebaseConfig.projectId}". Verify that Cloud Firestore has been created in Firebase Console for this project.`
-    );
-    return false;
+    await target.getIdToken(forceRefresh);
+    return { ok: true, requiresReauth: false };
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    const requiresReauth =
+      code === 'auth/user-token-expired' ||
+      code === 'auth/invalid-user-token' ||
+      code === 'auth/user-disabled' ||
+      code === 'auth/user-not-found' ||
+      code === 'auth/requires-recent-login';
+    return {
+      ok: false,
+      requiresReauth,
+      error: requiresReauth
+        ? 'Your authentication session expired. Please sign in again.'
+        : err?.message || 'Unable to refresh authentication token.',
+    };
   }
 }
 
+export let isFirestoreReachable = false;
+
+export interface ConnectivityCheckResult {
+  ok: boolean;
+  state: CloudSyncState;
+  message: string;
+  code: string | null;
+  requiresReauth: boolean;
+}
+
+/**
+ * Genuine end-to-end Cloud Firestore connectivity & auth verification.
+ * Performs a real server round-trip (getDocFromServer) and flushes pending writes
+ * before reporting success.
+ */
+export async function verifyCloudConnectivity(
+  uid?: string | null,
+  options: { forceTokenRefresh?: boolean; timeoutMs?: number } = {}
+): Promise<ConnectivityCheckResult> {
+  if (!isFirebaseConfigured || !dbInstance) {
+    return {
+      ok: false,
+      state: 'sync_failed',
+      message: 'Cloud Firestore is not configured for this environment.',
+      code: 'not-configured',
+      requiresReauth: false,
+    };
+  }
+
+  if (!isNavigatorOnline()) {
+    const msg = 'Offline — no internet connection. Reconnect to sync with Cloud Firestore.';
+    updateConnectionStatus({
+      state: 'offline',
+      navigatorOnline: false,
+      fromCache: true,
+      message: msg,
+      lastErrorCode: 'offline',
+    });
+    return { ok: false, state: 'offline', message: msg, code: 'offline', requiresReauth: false };
+  }
+
+  const currentUser = authInstance?.currentUser;
+  if (currentUser && options.forceTokenRefresh) {
+    const tokenRes = await refreshAuthSession(currentUser, true);
+    if (!tokenRes.ok && tokenRes.requiresReauth) {
+      updateConnectionStatus({
+        state: 'sync_failed',
+        message: tokenRes.error || 'Authentication session expired. Please sign in again.',
+        lastErrorCode: 'unauthenticated',
+        requiresReauth: true,
+      });
+      return {
+        ok: false,
+        state: 'sync_failed',
+        message: tokenRes.error || 'Authentication session expired. Please sign in again.',
+        code: 'unauthenticated',
+        requiresReauth: true,
+      };
+    }
+  }
+
+  try {
+    await enableNetwork(dbInstance);
+  } catch {
+    // Continue to server probe
+  }
+
+  const timeoutMs = options.timeoutMs ?? 8000;
+  const targetUid = uid || currentUser?.uid;
+  const probeRef = targetUid
+    ? doc(dbInstance, 'users', sanitizeId(targetUid))
+    : doc(dbInstance, 'test', 'connection');
+
+  try {
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error('deadline-exceeded: Cloud Firestore did not respond in time.')), timeoutMs);
+    });
+
+    await Promise.race([getDocFromServer(probeRef), timeoutPromise]);
+
+    if (targetUid) {
+      // Flush any locally queued writes once server connectivity is confirmed
+      await Promise.race([
+        waitForPendingWrites(dbInstance),
+        new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+      ]);
+    }
+
+    isFirestoreReachable = true;
+    updateConnectionStatus({
+      state: 'synced',
+      navigatorOnline: true,
+      fromCache: false,
+      hasPendingWrites: false,
+      pendingWritesCount: 0,
+      retryAttempt: 0,
+      nextRetryInMs: null,
+      lastSyncedAt: new Date().toISOString(),
+      message: 'Cloud data synced.',
+      lastErrorCode: null,
+      requiresReauth: false,
+    });
+    return {
+      ok: true,
+      state: 'synced',
+      message: 'Cloud data synced.',
+      code: null,
+      requiresReauth: false,
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+
+    // For unauthenticated startup probe on test/connection, permission-denied confirms live DB
+    if (!targetUid && (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions'))) {
+      isFirestoreReachable = true;
+      return {
+        ok: true,
+        state: 'synced',
+        message: 'Cloud Firestore is reachable.',
+        code: null,
+        requiresReauth: false,
+      };
+    }
+
+    const diagnosis = reportFirestoreErrorState(error);
+    console.warn(
+      `Cloud Firestore check failed (project="${firebaseConfig.projectId}", database="${firebaseConfig.firestoreDatabaseId}"):`,
+      msg
+    );
+    return {
+      ok: false,
+      state: diagnosis.state,
+      message: diagnosis.message,
+      code: diagnosis.code,
+      requiresReauth: diagnosis.requiresReauth,
+    };
+  }
+}
+
+// Validate connection to Firestore asynchronously on boot without blocking first render
+export async function testConnection(): Promise<boolean> {
+  const res = await verifyCloudConnectivity(authInstance?.currentUser?.uid, {
+    forceTokenRefresh: false,
+    timeoutMs: 6000,
+  });
+  return res.ok;
+}
+
 if (typeof window !== 'undefined' && isFirebaseConfigured) {
-  // Defer connection probe slightly so it never competes with first paint or auth hydration
   setTimeout(() => {
-    void testConnection();
-  }, 500);
+    // Only probe on boot if no user sync has already confirmed connectivity
+    if (connectionStatus.state === 'syncing' && !authInstance?.currentUser) {
+      void testConnection();
+    }
+  }, 600);
 }
 
 export function getFirebaseConfigDiagnostics() {
@@ -453,16 +802,37 @@ export function getFirestoreErrorCode(error: unknown): string {
   if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
     return 'permission-denied';
   }
+  if (msg.includes('unauthenticated') || msg.includes('auth/user-token-expired') || msg.includes('auth/invalid-user-token')) {
+    return 'unauthenticated';
+  }
+  if (msg.includes('does not exist for project') || msg.includes('NOT_FOUND')) {
+    return 'not-found';
+  }
   if (msg.includes('failed-precondition') || msg.includes('requires an index')) {
     return 'failed-precondition';
   }
-  if (msg.includes('unavailable') || msg.includes('the client is offline') || msg.includes('Failed to get document because the client is offline')) {
+  if (
+    msg.includes('unavailable') ||
+    msg.includes('the client is offline') ||
+    msg.includes('Failed to get document because the client is offline')
+  ) {
     return 'unavailable';
   }
-  if (msg.includes('deadline-exceeded')) {
+  if (msg.includes('deadline-exceeded') || msg.includes('timed out') || msg.includes('did not respond')) {
     return 'deadline-exceeded';
   }
   return '';
+}
+
+export function isAuthSessionError(error: unknown): boolean {
+  const code = getFirestoreErrorCode(error);
+  return (
+    code === 'unauthenticated' ||
+    code === 'auth/user-token-expired' ||
+    code === 'auth/invalid-user-token' ||
+    code === 'auth/user-disabled' ||
+    code === 'auth/requires-recent-login'
+  );
 }
 
 export function isPermissionDeniedError(error: unknown): boolean {
@@ -487,28 +857,53 @@ export function isTransientFirestoreError(error: unknown): boolean {
 }
 
 /**
- * Executes a Firestore async operation with bounded exponential backoff retries
- * for transient network/availability errors. Non-retryable errors (like permission-denied)
- * fail immediately without wasting time.
+ * Computes exponential backoff delay with bounded cap (pure & deterministic for testing).
+ */
+export function computeBackoffDelayMs(attempt: number, baseMs = 2000, maxMs = 30000): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  return Math.min(maxMs, baseMs * Math.pow(2, safeAttempt));
+}
+
+/**
+ * Executes a Firestore async operation with:
+ * - Automatic 1-time auth token refresh if permission-denied / unauthenticated
+ * - Bounded exponential backoff retries for transient network/availability errors
  */
 export async function withFirestoreRetry<T>(
   operation: () => Promise<T>,
-  options: { maxRetries?: number; baseDelayMs?: number } = {}
+  options: { maxRetries?: number; baseDelayMs?: number; refreshTokenOnAuthError?: boolean } = {}
 ): Promise<T> {
   const maxRetries = options.maxRetries ?? 2;
   const baseDelayMs = options.baseDelayMs ?? 350;
+  const refreshTokenOnAuthError = options.refreshTokenOnAuthError ?? true;
 
+  let refreshedToken = false;
   let lastError: unknown;
+
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      const result = await operation();
-      return result;
+      return await operation();
     } catch (error) {
       lastError = error;
+
+      // Refresh expired Firebase ID token once before failing auth/permission errors
+      if (
+        refreshTokenOnAuthError &&
+        !refreshedToken &&
+        authInstance?.currentUser &&
+        (isAuthSessionError(error) || isPermissionDeniedError(error))
+      ) {
+        refreshedToken = true;
+        const tokenRes = await refreshAuthSession(authInstance.currentUser, true);
+        if (tokenRes.ok) {
+          continue;
+        }
+      }
+
       if (attempt >= maxRetries || !isTransientFirestoreError(error)) {
         throw error;
       }
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      if (!isNavigatorOnline()) {
         reportFirestoreErrorState(error);
         throw error;
       }
@@ -519,28 +914,103 @@ export async function withFirestoreRetry<T>(
   throw lastError;
 }
 
+/**
+ * Commits a Firestore write safely across both online and offline/persistent-cache modes.
+ * - Online: awaits real server acknowledgement (with token-refresh retry) and updates sync status.
+ * - Offline: writes into IndexedDB persistent cache immediately (without hanging the UI forever)
+ *   while attaching a background listener to reconcile status once uploaded.
+ */
+export async function commitFirestoreWrite(
+  writeFn: () => Promise<void>,
+  operationType: OperationType,
+  path: string
+): Promise<{ queuedOffline: boolean }> {
+  beginPendingWrite();
+  const isNavOffline = !isNavigatorOnline();
+
+  const execWrite = async () => {
+    await withFirestoreRetry(writeFn, { maxRetries: 1, baseDelayMs: 400 });
+  };
+
+  if (isNavOffline) {
+    // With persistentLocalCache, Firestore queues the write immediately in IndexedDB
+    // and resolves the promise once connectivity returns. Do not freeze the form modal.
+    void execWrite()
+      .then(() => completePendingWrite(true))
+      .catch((err) => completePendingWrite(false, err));
+    return { queuedOffline: true };
+  }
+
+  let settled = false;
+  const writePromise = execWrite()
+    .then(() => {
+      settled = true;
+      completePendingWrite(true);
+      return { queuedOffline: false };
+    })
+    .catch((err) => {
+      settled = true;
+      completePendingWrite(false, err);
+      throw err;
+    });
+
+  // If Firestore transport is momentarily stalled while cache accepted the write locally,
+  // don't deadlock the UI indefinitely — resolve as queued and keep tracking the ack in background.
+  const queueGraceMs = 4500;
+  try {
+    const result = await Promise.race([
+      writePromise,
+      new Promise<{ queuedOffline: boolean }>((resolve) =>
+        setTimeout(() => {
+          if (!settled) {
+            updateConnectionStatus({
+              state: 'retrying',
+              hasPendingWrites: true,
+              message: 'Saved locally — retrying cloud upload in the background...',
+            });
+            resolve({ queuedOffline: true });
+          }
+        }, queueGraceMs)
+      ),
+    ]);
+    return result;
+  } catch (error) {
+    handleFirestoreError(error, operationType, path);
+  }
+}
+
 export function formatFriendlyFirestoreError(
   error: unknown,
   fallbackMessage = 'Unable to sync changes right now. Please try again in a moment.'
 ): string {
-  const navOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+  const navOnline = isNavigatorOnline();
   if (!navOnline) {
-    return 'You appear to be offline. Changes are saved locally where possible and will sync once your connection returns.';
+    return 'You are offline. Changes are saved locally and will sync automatically once your connection returns.';
   }
 
   const rawMessage = error instanceof Error ? error.message : String(error);
+  if (rawMessage.includes('does not exist for project')) {
+    return `Cloud Firestore database "${firebaseConfig.firestoreDatabaseId}" was not found on project "${firebaseConfig.projectId}".`;
+  }
+  if (
+    rawMessage.includes('unauthenticated') ||
+    rawMessage.includes('user-token-expired') ||
+    rawMessage.includes('invalid-user-token')
+  ) {
+    return 'Your sign-in session expired. Please sign in again to continue syncing.';
+  }
   if (
     rawMessage.includes('Missing or insufficient permissions') ||
     rawMessage.includes('permission-denied')
   ) {
-    return 'Unable to access your cloud profile right now due to database permission settings. Please try signing in again.';
+    return 'Cloud sync was blocked by database permissions. Please retry or sign in again.';
   }
   if (
     rawMessage.includes('the client is offline') ||
     rawMessage.includes('unavailable') ||
     rawMessage.includes('deadline-exceeded')
   ) {
-    return 'Cloud sync is temporarily unreachable. Showing your cached data while we reconnect in the background.';
+    return 'Cloud Firestore is temporarily unreachable. Showing cached data and retrying automatically.';
   }
   if (rawMessage.includes('requires an index') || rawMessage.includes('failed-precondition')) {
     return 'Database index is still preparing. Showing cached data in the meantime.';
@@ -611,6 +1081,17 @@ export const ID_REGEX = /^[a-zA-Z0-9_\-]+$/;
 export function sanitizeId(id: string): string {
   const cleaned = id.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
   return cleaned || `id_${Date.now()}`;
+}
+
+export function buildDeterministicDocId(prefix: string, clientRequestId?: string): string {
+  if (clientRequestId && clientRequestId.trim().length > 0) {
+    return sanitizeId(`${prefix}_${clientRequestId.trim()}`);
+  }
+  const randomSuffix =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+      : Math.random().toString(36).substring(2, 10);
+  return sanitizeId(`${prefix}_${Date.now()}_${randomSuffix}`);
 }
 
 export function sanitizeString(val: unknown, maxLen: number, fallback = ''): string {

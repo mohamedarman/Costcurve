@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import {
   Transaction,
@@ -40,9 +40,11 @@ export const TransactionFormModal: React.FC<TransactionFormModalProps> = ({
   const [tagsInput, setTagsInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const clientRequestIdRef = useRef<string>('');
 
   useEffect(() => {
     if (transactionToEdit) {
+      clientRequestIdRef.current = '';
       setKind(transactionToEdit.kind);
       setAmount(String(transactionToEdit.amount));
       setCategoryId(transactionToEdit.categoryId);
@@ -53,7 +55,11 @@ export const TransactionFormModal: React.FC<TransactionFormModalProps> = ({
       setAccount(transactionToEdit.account);
       setNotes(transactionToEdit.notes || '');
       setTagsInput((transactionToEdit.tags || []).join(', '));
-    } else {
+    } else if (isOpen) {
+      clientRequestIdRef.current =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+          : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       setKind(defaultKind);
       setAmount('');
       setDescription('');
@@ -75,6 +81,7 @@ export const TransactionFormModal: React.FC<TransactionFormModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     const num = parseFloat(amount);
     if (isNaN(num) || num <= 0) {
       setError('Enter a valid amount greater than zero.');
@@ -109,6 +116,7 @@ export const TransactionFormModal: React.FC<TransactionFormModalProps> = ({
         });
       } else {
         await api.createTransaction({
+          clientRequestId: clientRequestIdRef.current,
           amount: num,
           kind,
           categoryId,
@@ -124,7 +132,7 @@ export const TransactionFormModal: React.FC<TransactionFormModalProps> = ({
       onSuccess();
       onClose();
     } catch (err: any) {
-      setError(err.message);
+      setError(err?.message || 'Unable to save transaction. Please try again.');
     } finally {
       setLoading(false);
     }

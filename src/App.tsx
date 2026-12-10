@@ -481,8 +481,10 @@ export default function App() {
         onCurrencyChange={handleCurrencyChange}
       />
 
-      {/* Conditional Offline / Cloud Sync Status Banner (hidden when online & healthy) */}
-      {authMode === 'firebase' && <ConnectionBanner syncError={syncError} />}
+      {/* 5-State Cloud Sync Status Banner (Synced, Syncing, Offline, Retrying, Sync failed) */}
+      {authMode === 'firebase' && (
+        <ConnectionBanner syncError={syncError} onReauthenticate={handleLogout} />
+      )}
 
       <div className="flex-1 flex min-w-0 w-full">
         {/* Sidebar */}

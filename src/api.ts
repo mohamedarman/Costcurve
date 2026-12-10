@@ -18,6 +18,7 @@ import {
   getDocFromCache,
   getDocs,
   limit,
+  runTransaction,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -40,6 +41,8 @@ import {
   sanitizeString,
   waitForAuthUser,
   withFirestoreRetry,
+  commitFirestoreWrite,
+  buildDeterministicDocId,
   reportFirestoreErrorState,
 } from './firebase.ts';
 import {
@@ -871,14 +874,25 @@ export const api = {
       payload.degreeSemester = sanitizeString(updates.degreeSemester, 120, '');
     }
 
-    try {
-      await withFirestoreRetry(() => updateDoc(userRef, payload), { maxRetries: 1 });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, userPath);
-    }
+    await commitFirestoreWrite(
+      () => updateDoc(userRef, payload),
+      OperationType.UPDATE,
+      userPath
+    );
 
-    const refreshed = await this.getMe(true);
-    return { user: refreshed.user, message: 'Profile saved' };
+    const updatedUser: User = mapDocToUser(
+      uid,
+      {
+        ...existing,
+        ...payload,
+        updatedAt: new Date().toISOString(),
+      },
+      (cachedUserProfiles.get(fbUser.uid)?.isAdmin) ?? false,
+      (cachedUserProfiles.get(fbUser.uid)?.role === 'owner')
+    );
+    cachedUserProfiles.set(fbUser.uid, updatedUser);
+    saveCachedUserProfile(updatedUser);
+    return { user: updatedUser, message: 'Profile saved' };
   },
 
   async changePassword(currentPassword: string, newPassword: string): Promise<{ message: string }> {
@@ -1008,11 +1022,11 @@ export const api = {
       updatedAt: serverTimestamp(),
     };
 
-    try {
-      await setDoc(doc(db, 'categories', id), payload);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
+    await commitFirestoreWrite(
+      () => setDoc(doc(db, 'categories', id), payload),
+      OperationType.CREATE,
+      path
+    );
 
     return {
       category: {
@@ -1031,12 +1045,12 @@ export const api = {
     }
     const cleanId = sanitizeId(id);
     const path = `categories/${cleanId}`;
-    try {
-      await deleteDoc(doc(db, 'categories', cleanId));
-      return { message: 'Category deleted' };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+    await commitFirestoreWrite(
+      () => deleteDoc(doc(db, 'categories', cleanId)),
+      OperationType.DELETE,
+      path
+    );
+    return { message: 'Category deleted' };
   },
 
   // --- Transactions ---
@@ -1090,7 +1104,9 @@ export const api = {
     };
   },
 
-  async createTransaction(tx: Partial<Transaction>): Promise<{ transaction: Transaction; message: string }> {
+  async createTransaction(
+    tx: Partial<Transaction> & { clientRequestId?: string }
+  ): Promise<{ transaction: Transaction; message: string; queuedOffline?: boolean }> {
     const ctx = await resolveAuthMode();
     if (ctx.mode === 'local') {
       const created = clientStore.createTransaction(tx);
@@ -1100,7 +1116,8 @@ export const api = {
     const categories = await fetchUserCategoriesRaw(fbUser.uid);
     const matchedCat = categories.find((c) => c.id === tx.categoryId);
 
-    const id = sanitizeId(`tx_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`);
+    // Deterministic ID when clientRequestId is provided -> 100% idempotent across retries (zero duplicates)
+    const id = buildDeterministicDocId('tx', tx.clientRequestId || tx.id);
     const path = `transactions/${id}`;
     const kind: TransactionKind = tx.kind === 'income' ? 'income' : 'expense';
     const categoryId = sanitizeId(tx.categoryId || (kind === 'income' ? 'cat-allowance' : 'cat-other-exp'));
@@ -1137,11 +1154,11 @@ export const api = {
       payload.recurringId = sanitizeId(tx.recurringId);
     }
 
-    try {
-      await setDoc(doc(db, 'transactions', id), payload);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
+    const writeRes = await commitFirestoreWrite(
+      () => setDoc(doc(db, 'transactions', id), payload),
+      OperationType.CREATE,
+      path
+    );
 
     const nowIso = new Date().toISOString();
     return {
@@ -1150,7 +1167,10 @@ export const api = {
         createdAt: nowIso,
         updatedAt: nowIso,
       },
-      message: 'Transaction recorded in Cloud Firestore',
+      queuedOffline: writeRes.queuedOffline,
+      message: writeRes.queuedOffline
+        ? 'Transaction saved locally — will sync to cloud automatically'
+        : 'Transaction synced to Cloud Firestore',
     };
   },
 
@@ -1226,11 +1246,11 @@ export const api = {
       updatedAt: serverTimestamp(),
     };
 
-    try {
-      await updateDoc(txRef, updatePayload);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
+    await commitFirestoreWrite(
+      () => updateDoc(txRef, updatePayload),
+      OperationType.UPDATE,
+      path
+    );
 
     return {
       transaction: {
@@ -1252,12 +1272,12 @@ export const api = {
     }
     const cleanId = sanitizeId(id);
     const path = `transactions/${cleanId}`;
-    try {
-      await deleteDoc(doc(db, 'transactions', cleanId));
-      return { message: 'Transaction deleted' };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+    await commitFirestoreWrite(
+      () => deleteDoc(doc(db, 'transactions', cleanId)),
+      OperationType.DELETE,
+      path
+    );
+    return { message: 'Transaction deleted' };
   },
 
   async bulkDeleteTransactions(ids: string[]): Promise<{ count: number; message: string }> {
@@ -1272,22 +1292,41 @@ export const api = {
       batch.delete(doc(db, 'transactions', cleanId));
       count++;
     }
-    try {
-      await batch.commit();
-      return { count, message: `Deleted ${count} transactions` };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, 'transactions');
-    }
+    await commitFirestoreWrite(
+      () => batch.commit(),
+      OperationType.DELETE,
+      'transactions'
+    );
+    return { count, message: `Deleted ${count} transactions` };
   },
 
   async importCsv(rows: any[]): Promise<{ imported: number; skippedDuplicates: number; errors: string[]; message: string }> {
-    await resolveAuthMode();
+    const ctx = await resolveAuthMode();
+    const existingList =
+      ctx.mode === 'firebase'
+        ? await fetchUserTransactionsRaw(ctx.fbUser.uid)
+        : clientStore.getTransactions({ limit: 5000 }).items;
+
+    const existingSignatures = new Set(
+      existingList.map(
+        (t) => `${t.date}|${t.kind}|${roundMoney(t.amount)}|${(t.description || '').trim().toLowerCase()}`
+      )
+    );
+
     let count = 0;
+    let skippedDuplicates = 0;
     const errors: string[] = [];
-    for (const row of rows) {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
       if (row.amount && Number(row.amount) > 0) {
+        const sig = `${row.date || ''}|${row.kind === 'income' ? 'income' : 'expense'}|${roundMoney(Number(row.amount))}|${String(row.description || '').trim().toLowerCase()}`;
+        if (existingSignatures.has(sig)) {
+          skippedDuplicates++;
+          continue;
+        }
         try {
           await this.createTransaction(row);
+          existingSignatures.add(sig);
           count++;
         } catch (err: any) {
           errors.push(err.message || 'Row import error');
@@ -1296,9 +1335,11 @@ export const api = {
     }
     return {
       imported: count,
-      skippedDuplicates: 0,
+      skippedDuplicates,
       errors,
-      message: `Imported ${count} transactions`,
+      message: skippedDuplicates > 0
+        ? `Imported ${count} transactions (${skippedDuplicates} duplicates skipped)`
+        : `Imported ${count} transactions`,
     };
   },
 
@@ -1337,19 +1378,20 @@ export const api = {
 
     if (existing) {
       const path = `budgets/${existing.id}`;
-      try {
-        await updateDoc(doc(db, 'budgets', existing.id), {
-          amount,
-          warningThreshold,
-          updatedAt: serverTimestamp(),
-        });
-        return { ...existing, amount, warningThreshold };
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, path);
-      }
+      await commitFirestoreWrite(
+        () =>
+          updateDoc(doc(db, 'budgets', existing.id), {
+            amount,
+            warningThreshold,
+            updatedAt: serverTimestamp(),
+          }),
+        OperationType.UPDATE,
+        path
+      );
+      return { ...existing, amount, warningThreshold };
     }
 
-    const id = sanitizeId(`bdg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
+    const id = buildDeterministicDocId('bdg', `${fbUser.uid}_${month}_${categoryId}`);
     const path = `budgets/${id}`;
     const payload = {
       id,
@@ -1363,12 +1405,12 @@ export const api = {
       updatedAt: serverTimestamp(),
     };
 
-    try {
-      await setDoc(doc(db, 'budgets', id), payload);
-      return payload;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
+    await commitFirestoreWrite(
+      () => setDoc(doc(db, 'budgets', id), payload),
+      OperationType.CREATE,
+      path
+    );
+    return payload;
   },
 
   async deleteBudget(id: string): Promise<any> {
@@ -1379,12 +1421,12 @@ export const api = {
     }
     const cleanId = sanitizeId(id);
     const path = `budgets/${cleanId}`;
-    try {
-      await deleteDoc(doc(db, 'budgets', cleanId));
-      return { message: 'Budget deleted' };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+    await commitFirestoreWrite(
+      () => deleteDoc(doc(db, 'budgets', cleanId)),
+      OperationType.DELETE,
+      path
+    );
+    return { message: 'Budget deleted' };
   },
 
   // --- Savings Goals ---
@@ -1458,11 +1500,11 @@ export const api = {
       updatedAt: serverTimestamp(),
     };
 
-    try {
-      await setDoc(doc(db, 'savingsGoals', id), payload);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
+    await commitFirestoreWrite(
+      () => setDoc(doc(db, 'savingsGoals', id), payload),
+      OperationType.CREATE,
+      path
+    );
 
     return {
       goal: {
@@ -1482,32 +1524,74 @@ export const api = {
     const path = `savingsGoals/${cleanId}`;
     const goalRef = doc(db, 'savingsGoals', cleanId);
 
-    let snap;
-    try {
-      snap = await getDoc(goalRef);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, path);
-    }
+    let title = 'Savings Goal';
+    let newCurrent = 0;
+    let newStatus: 'in_progress' | 'completed' = 'in_progress';
 
-    if (!snap || !snap.exists()) {
-      throw new Error('Savings goal not found.');
-    }
-
-    const data = snap.data();
-    const newCurrent = Math.min(100000000, Math.max(0, roundMoney(Number(data.currentAmount) + Number(amount))));
-    const newStatus = newCurrent >= Number(data.targetAmount) ? 'completed' : 'in_progress';
-
-    try {
-      await updateDoc(goalRef, {
-        title: data.title,
-        targetAmount: data.targetAmount,
-        currentAmount: newCurrent,
-        targetDate: data.targetDate,
-        status: newStatus,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
+    const isNavOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+    if (isNavOnline) {
+      // Atomic Firestore transaction prevents lost deposits on simultaneous multi-tab/multi-device updates
+      try {
+        const res = await withFirestoreRetry(
+          () =>
+            runTransaction(db, async (tx) => {
+              const snap = await tx.get(goalRef);
+              if (!snap.exists()) {
+                throw new Error('Savings goal not found.');
+              }
+              const data = snap.data();
+              const updatedCurrent = Math.min(
+                100000000,
+                Math.max(0, roundMoney(Number(data.currentAmount) + Number(amount)))
+              );
+              const updatedStatus: 'in_progress' | 'completed' =
+                updatedCurrent >= Number(data.targetAmount) ? 'completed' : 'in_progress';
+              tx.update(goalRef, {
+                title: data.title,
+                targetAmount: data.targetAmount,
+                currentAmount: updatedCurrent,
+                targetDate: data.targetDate,
+                status: updatedStatus,
+                updatedAt: serverTimestamp(),
+              });
+              return { title: data.title || 'Savings Goal', updatedCurrent, updatedStatus };
+            }),
+          { maxRetries: 1 }
+        );
+        title = res.title;
+        newCurrent = res.updatedCurrent;
+        newStatus = res.updatedStatus;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, path);
+      }
+    } else {
+      // Offline fallback: update locally queued in IndexedDB persistent cache
+      let snap;
+      try {
+        snap = await getDoc(goalRef);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, path);
+      }
+      if (!snap || !snap.exists()) {
+        throw new Error('Savings goal not found.');
+      }
+      const data = snap.data();
+      title = data.title || 'Savings Goal';
+      newCurrent = Math.min(100000000, Math.max(0, roundMoney(Number(data.currentAmount) + Number(amount))));
+      newStatus = newCurrent >= Number(data.targetAmount) ? 'completed' : 'in_progress';
+      await commitFirestoreWrite(
+        () =>
+          updateDoc(goalRef, {
+            title: data.title,
+            targetAmount: data.targetAmount,
+            currentAmount: newCurrent,
+            targetDate: data.targetDate,
+            status: newStatus,
+            updatedAt: serverTimestamp(),
+          }),
+        OperationType.UPDATE,
+        path
+      );
     }
 
     if (recordTransaction && Number(amount) > 0) {
@@ -1516,7 +1600,7 @@ export const api = {
         kind: 'expense',
         categoryId: 'cat-personal',
         categoryName: 'Personal Care',
-        description: `Deposit to savings goal: ${data.title}`,
+        description: `Deposit to savings goal: ${title}`,
         merchant: 'Savings Goal',
         date: new Date().toISOString().split('T')[0],
         paymentMethod: 'UPI',
@@ -1535,12 +1619,12 @@ export const api = {
     }
     const cleanId = sanitizeId(id);
     const path = `savingsGoals/${cleanId}`;
-    try {
-      await deleteDoc(doc(db, 'savingsGoals', cleanId));
-      return { message: 'Goal removed' };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+    await commitFirestoreWrite(
+      () => deleteDoc(doc(db, 'savingsGoals', cleanId)),
+      OperationType.DELETE,
+      path
+    );
+    return { message: 'Goal removed' };
   },
 
   // --- Recurring Payments ---
@@ -1628,11 +1712,11 @@ export const api = {
       updatedAt: serverTimestamp(),
     };
 
-    try {
-      await setDoc(doc(db, 'recurringPayments', id), payload);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
+    await commitFirestoreWrite(
+      () => setDoc(doc(db, 'recurringPayments', id), payload),
+      OperationType.CREATE,
+      path
+    );
 
     return {
       recurring: {
@@ -1690,12 +1774,12 @@ export const api = {
     }
     const cleanId = sanitizeId(id);
     const path = `recurringPayments/${cleanId}`;
-    try {
-      await deleteDoc(doc(db, 'recurringPayments', cleanId));
-      return { message: 'Recurring commitment removed' };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+    await commitFirestoreWrite(
+      () => deleteDoc(doc(db, 'recurringPayments', cleanId)),
+      OperationType.DELETE,
+      path
+    );
+    return { message: 'Recurring commitment removed' };
   },
 
   // --- Splits & Debts ---
@@ -1786,11 +1870,11 @@ export const api = {
       updatedAt: serverTimestamp(),
     };
 
-    try {
-      await setDoc(doc(db, 'splitExpenses', id), payload);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
+    await commitFirestoreWrite(
+      () => setDoc(doc(db, 'splitExpenses', id), payload),
+      OperationType.CREATE,
+      path
+    );
 
     return {
       split: {
@@ -1812,7 +1896,7 @@ export const api = {
 
     let snap;
     try {
-      snap = await getDoc(splitRef);
+      snap = await withFirestoreRetry(() => getDoc(splitRef), { maxRetries: 1 });
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, path);
     }
@@ -1833,16 +1917,17 @@ export const api = {
 
     const status = updates.status === 'settled' ? 'settled' : existing.status;
 
-    try {
-      await updateDoc(splitRef, {
-        status,
-        participants: sanitizedParticipants,
-        updatedAt: serverTimestamp(),
-      });
-      return { id: cleanId, ...existing, status, participants: sanitizedParticipants };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
+    await commitFirestoreWrite(
+      () =>
+        updateDoc(splitRef, {
+          status,
+          participants: sanitizedParticipants,
+          updatedAt: serverTimestamp(),
+        }),
+      OperationType.UPDATE,
+      path
+    );
+    return { id: cleanId, ...existing, status, participants: sanitizedParticipants };
   },
 
   async deleteSplit(id: string): Promise<any> {
@@ -1853,12 +1938,12 @@ export const api = {
     }
     const cleanId = sanitizeId(id);
     const path = `splitExpenses/${cleanId}`;
-    try {
-      await deleteDoc(doc(db, 'splitExpenses', cleanId));
-      return { message: 'Split deleted' };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+    await commitFirestoreWrite(
+      () => deleteDoc(doc(db, 'splitExpenses', cleanId)),
+      OperationType.DELETE,
+      path
+    );
+    return { message: 'Split deleted' };
   },
 
   async getDebts(): Promise<{ debts: DebtRecord[] }> {
@@ -1923,11 +2008,11 @@ export const api = {
       updatedAt: serverTimestamp(),
     };
 
-    try {
-      await setDoc(doc(db, 'debts', id), payload);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
+    await commitFirestoreWrite(
+      () => setDoc(doc(db, 'debts', id), payload),
+      OperationType.CREATE,
+      path
+    );
 
     return {
       debt: {
@@ -1949,7 +2034,7 @@ export const api = {
 
     let snap;
     try {
-      snap = await getDoc(debtRef);
+      snap = await withFirestoreRetry(() => getDoc(debtRef), { maxRetries: 1 });
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, path);
     }
@@ -1971,18 +2056,19 @@ export const api = {
     const dueDate =
       updates.dueDate !== undefined ? sanitizeString(updates.dueDate, 32, '') : existing.dueDate;
 
-    try {
-      await updateDoc(debtRef, {
-        status,
-        amount,
-        description,
-        dueDate,
-        updatedAt: serverTimestamp(),
-      });
-      return { id: cleanId, ...existing, status, amount, description, dueDate };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
+    await commitFirestoreWrite(
+      () =>
+        updateDoc(debtRef, {
+          status,
+          amount,
+          description,
+          dueDate,
+          updatedAt: serverTimestamp(),
+        }),
+      OperationType.UPDATE,
+      path
+    );
+    return { id: cleanId, ...existing, status, amount, description, dueDate };
   },
 
   async deleteDebt(id: string): Promise<any> {
@@ -1993,12 +2079,12 @@ export const api = {
     }
     const cleanId = sanitizeId(id);
     const path = `debts/${cleanId}`;
-    try {
-      await deleteDoc(doc(db, 'debts', cleanId));
-      return { message: 'Debt removed' };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+    await commitFirestoreWrite(
+      () => deleteDoc(doc(db, 'debts', cleanId)),
+      OperationType.DELETE,
+      path
+    );
+    return { message: 'Debt removed' };
   },
 
   // --- Analytics, Insights & Budget Advisor ---
